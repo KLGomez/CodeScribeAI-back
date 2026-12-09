@@ -65,28 +65,41 @@ describe('NotionIntegrationService (N-2, N-4)', () => {
     }),
   };
 
-  const mockJwtService = {
-    sign: vi.fn().mockReturnValue('mock_signed_state_jwt'),
-    verify: vi.fn(),
+  const redisStore = new Map<string, string>();
+  const mockRedisService = {
+    set: vi.fn().mockImplementation(async (key: string, val: string) => {
+      redisStore.set(key, val);
+    }),
+    getDel: vi.fn().mockImplementation(async (key: string) => {
+      const val = redisStore.get(key) || null;
+      redisStore.delete(key);
+      return val;
+    }),
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
+    redisStore.clear();
     service = new NotionIntegrationService(
       mockUserModel as any,
       mockConfigService as any,
-      mockJwtService as any,
+      mockRedisService as any,
     );
   });
 
   describe('getAuthUrl', () => {
-    it('debe generar una URL de autorización de Notion con state firmado para usuarios normales', async () => {
+    it('debe generar una URL de autorización de Notion con state opaco guardado en Redis (TTL 600s)', async () => {
       const result = await service.getAuthUrl(mockUser);
 
       expect(result.url).toContain('https://api.notion.com/v1/oauth/authorize');
       expect(result.url).toContain('client_id=mock_notion_client_id');
-      expect(result.url).toContain('state=mock_signed_state_jwt');
-      expect(mockJwtService.sign).toHaveBeenCalled();
+      expect(mockRedisService.set).toHaveBeenCalledTimes(1);
+      const [key, val, ttl] = mockRedisService.set.mock.calls[0];
+      expect(key).toMatch(/^notion:state:[a-f0-9]{64}$/);
+      expect(val).toBe('66faef1234567890abcdef01');
+      expect(ttl).toBe(600);
+      const state = key.replace('notion:state:', '');
+      expect(result.url).toContain(`state=${state}`);
     });
 
     it('debe rechazar con 403 si el usuario es demo', async () => {
@@ -98,31 +111,22 @@ describe('NotionIntegrationService (N-2, N-4)', () => {
 
   describe('handleCallback', () => {
     it('debe rechazar con 400 si el state es inválido o expiró', async () => {
-      mockJwtService.verify.mockImplementation(() => {
-        throw new Error('jwt expired');
-      });
-
       await expect(
         service.handleCallback(mockUser, { code: 'code_123', state: 'bad_state' }),
       ).rejects.toThrow(BadRequestException);
     });
 
     it('debe rechazar con 400 si el state pertenece a otro usuario (CSRF)', async () => {
-      mockJwtService.verify.mockReturnValue({
-        sub: 'other_user_id',
-        purpose: 'notion-oauth',
-      });
+      redisStore.set('notion:state:valid_state', 'other_user_id');
 
       await expect(
         service.handleCallback(mockUser, { code: 'code_123', state: 'valid_state' }),
       ).rejects.toThrow(BadRequestException);
+      expect(redisStore.has('notion:state:valid_state')).toBe(false);
     });
 
     it('debe canjear el código con éxito, cifrar el token y guardarlo en el usuario', async () => {
-      mockJwtService.verify.mockReturnValue({
-        sub: '66faef1234567890abcdef01',
-        purpose: 'notion-oauth',
-      });
+      redisStore.set('notion:state:valid_state_opaque', '66faef1234567890abcdef01');
 
       // Mock de global.fetch para Notion token exchange
       const mockFetchResponse = {
@@ -138,7 +142,7 @@ describe('NotionIntegrationService (N-2, N-4)', () => {
 
       const result = await service.handleCallback(mockUser, {
         code: 'auth_code_notion_success',
-        state: 'valid_state_jwt',
+        state: 'valid_state_opaque',
       });
 
       expect(result.connected).toBe(true);

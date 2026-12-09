@@ -40,12 +40,43 @@ describe('Configuration & Production Validation (B-3)', () => {
     );
   });
 
-  it('debe fallar si faltan credenciales de Notion en producción', () => {
+  it('debe validar exitosamente en producción sin Notion si NOTION_ENABLED no está activo ni hay claves parciales', () => {
+    const noNotionEnv = { ...validProductionEnv };
+    delete noNotionEnv.NOTION_CLIENT_ID;
+    delete noNotionEnv.NOTION_CLIENT_SECRET;
+    delete noNotionEnv.NOTION_REDIRECT_URI;
+
+    expect(() => validateProductionConfig(noNotionEnv)).not.toThrow();
+  });
+
+  it('debe fallar si NOTION_ENABLED=true y faltan credenciales de Notion en producción', () => {
+    const partialNotionEnv = { ...validProductionEnv, NOTION_ENABLED: 'true' };
+    delete partialNotionEnv.NOTION_CLIENT_ID;
+    delete partialNotionEnv.NOTION_CLIENT_SECRET;
+    delete partialNotionEnv.NOTION_REDIRECT_URI;
+
+    expect(() => validateProductionConfig(partialNotionEnv)).toThrow(
+      /Variables de entorno críticas ausentes en producción: NOTION_CLIENT_ID, NOTION_CLIENT_SECRET, NOTION_REDIRECT_URI/,
+    );
+  });
+
+  it('debe fallar si se proveen credenciales parciales de Notion en producción', () => {
     const noNotionEnv = { ...validProductionEnv };
     delete noNotionEnv.NOTION_CLIENT_ID;
 
     expect(() => validateProductionConfig(noNotionEnv)).toThrow(
       /Variables de entorno críticas ausentes en producción: NOTION_CLIENT_ID/,
+    );
+  });
+
+  it('debe fallar si NOTION_REDIRECT_URI no es una URL válida en producción', () => {
+    const badNotionUrlEnv = {
+      ...validProductionEnv,
+      NOTION_REDIRECT_URI: 'not-a-valid-url',
+    };
+
+    expect(() => validateProductionConfig(badNotionUrlEnv)).toThrow(
+      /NOTION_REDIRECT_URI debe ser una URL válida/,
     );
   });
 
@@ -79,35 +110,66 @@ describe('Configuration & Production Validation (B-3)', () => {
     );
   });
 
-  it('debe fallar si alguna variable contiene placeholders o valores por defecto de desarrollo', () => {
+  it('debe fallar si alguna variable contiene placeholders o valores por defecto de desarrollo sin exponer el secreto', () => {
     const placeholderEnv = {
       ...validProductionEnv,
       GITHUB_TOKEN_ENCRYPTION_KEY: '12345678901234567890123456789012',
     };
 
     expect(() => validateProductionConfig(placeholderEnv)).toThrow(
-      /contiene un valor por defecto o placeholder no permitido en producción/,
+      /GITHUB_TOKEN_ENCRYPTION_KEY contiene un valor por defecto o placeholder no permitido en producción$/,
     );
   });
 
-  it('debe fallar si una variable contiene "CHANGE_ME" en producción', () => {
+  it('debe fallar si una variable contiene "CHANGE_ME" en producción sin imprimir el valor secreto', () => {
+    const secretVal = 'CHANGE_ME_NOW_PLEASE_SECURE_SECRET_123';
     const changeMeEnv = {
       ...validProductionEnv,
-      AI_SERVICE_SECRET: 'CHANGE_ME_NOW_PLEASE_SECURE_SECRET_123',
+      AI_SERVICE_SECRET: secretVal,
     };
 
-    expect(() => validateProductionConfig(changeMeEnv)).toThrow(
+    let caughtError: Error | null = null;
+    try {
+      validateProductionConfig(changeMeEnv);
+    } catch (err: any) {
+      caughtError = err;
+    }
+
+    expect(caughtError).not.toBeNull();
+    expect(caughtError!.message).toMatch(
       /AI_SERVICE_SECRET contiene un valor por defecto o placeholder no permitido/,
     );
+    expect(caughtError!.message).not.toContain(secretVal);
   });
 
-  it('en desarrollo no debe lanzar excepción aunque falten variables', () => {
+  it('en desarrollo no debe lanzar excepción aunque falten variables y debe usar fallback de 32 bytes y defaults ops', () => {
     process.env.NODE_ENV = 'development';
     process.env.JWT_SECRET = '';
+    delete process.env.GITHUB_TOKEN_ENCRYPTION_KEY;
+    delete process.env.NOTION_REDIRECT_URI;
     const config = configuration();
 
     expect(config.nodeEnv).toBe('development');
     expect(config.jwt.secret).toBeDefined();
     expect(config.throttle.limit).toBe(100);
+    expect(Buffer.byteLength(config.githubTokenEncryptionKey, 'utf8')).toBe(32);
+    expect(config.notion.redirectUri).toBe('http://localhost:5173/auth/notion/callback');
+    expect(config.ops).toEqual({
+      pauseAnalyses: false,
+      demoEnabled: false,
+      maxDailyGlobalAnalyses: 40,
+      maxDailyUsdCap: 2.0,
+      maxMonthlyUsdCap: 20.0,
+      estimatedCostPerAnalysisUsd: 0.05,
+    });
+  });
+
+  it('debe lanzar error explícito en desarrollo si GITHUB_TOKEN_ENCRYPTION_KEY se provee con longitud distinta de 32 bytes', () => {
+    process.env.NODE_ENV = 'development';
+    process.env.GITHUB_TOKEN_ENCRYPTION_KEY = 'clave_invalida_corta';
+
+    expect(() => configuration()).toThrow(
+      /GITHUB_TOKEN_ENCRYPTION_KEY debe medir exactamente 32 bytes/,
+    );
   });
 });

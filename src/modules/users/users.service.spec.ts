@@ -8,6 +8,8 @@ describe('UsersService - deleteAccount', () => {
   let mockUserModel: any;
   let mockDocumentationModel: any;
   let mockJobModel: any;
+  let mockRepositoryModel: any;
+  let mockAnalysisQueue: any;
   let mockConfigService: any;
 
   const userId = new Types.ObjectId().toString();
@@ -33,6 +35,16 @@ describe('UsersService - deleteAccount', () => {
       }),
     };
 
+    mockRepositoryModel = {
+      deleteMany: vi.fn().mockReturnValue({
+        exec: vi.fn().mockResolvedValue({ deletedCount: 1 }),
+      }),
+    };
+
+    mockAnalysisQueue = {
+      getJobs: vi.fn().mockResolvedValue([]),
+    };
+
     mockConfigService = {
       get: vi.fn(),
     };
@@ -41,11 +53,13 @@ describe('UsersService - deleteAccount', () => {
       mockUserModel,
       mockDocumentationModel,
       mockJobModel,
+      mockRepositoryModel,
+      mockAnalysisQueue,
       mockConfigService,
     );
   });
 
-  it('debe ejecutar la eliminación en cascada en el orden correcto (documentación, jobs, usuario)', async () => {
+  it('debe ejecutar la eliminación en cascada en el orden correcto (documentación, jobs, repositorios, cola, usuario)', async () => {
     const callOrder: string[] = [];
 
     mockDocumentationModel.deleteMany.mockImplementation(() => {
@@ -58,6 +72,28 @@ describe('UsersService - deleteAccount', () => {
       return { exec: vi.fn().mockResolvedValue({ deletedCount: 1 }) };
     });
 
+    mockRepositoryModel.deleteMany.mockImplementation(() => {
+      callOrder.push('repository');
+      return { exec: vi.fn().mockResolvedValue({ deletedCount: 1 }) };
+    });
+
+    const userBullJob = {
+      id: 'bull-1',
+      data: { userId },
+      remove: vi.fn().mockImplementation(async () => {
+        callOrder.push('queue-remove-user');
+      }),
+    };
+    const otherBullJob = {
+      id: 'bull-2',
+      data: { userId: 'other-user-id' },
+      remove: vi.fn(),
+    };
+    mockAnalysisQueue.getJobs.mockImplementation(async () => {
+      callOrder.push('queue-scan');
+      return [userBullJob, otherBullJob];
+    });
+
     mockUserModel.findByIdAndDelete.mockImplementation(() => {
       callOrder.push('user');
       return { exec: vi.fn().mockResolvedValue({ _id: userId }) };
@@ -65,9 +101,19 @@ describe('UsersService - deleteAccount', () => {
 
     await service.deleteAccount(userId);
 
-    expect(callOrder).toEqual(['documentation', 'job', 'user']);
+    expect(callOrder).toEqual([
+      'documentation',
+      'job',
+      'repository',
+      'queue-scan',
+      'queue-remove-user',
+      'user',
+    ]);
     expect(mockDocumentationModel.deleteMany).toHaveBeenCalled();
     expect(mockJobModel.deleteMany).toHaveBeenCalled();
+    expect(mockRepositoryModel.deleteMany).toHaveBeenCalled();
+    expect(userBullJob.remove).toHaveBeenCalledTimes(1);
+    expect(otherBullJob.remove).not.toHaveBeenCalled();
     expect(mockUserModel.findByIdAndDelete).toHaveBeenCalledWith(userId);
   });
 

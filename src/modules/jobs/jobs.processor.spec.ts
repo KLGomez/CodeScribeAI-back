@@ -1,0 +1,109 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { HttpException } from '@nestjs/common';
+import { UnrecoverableError } from 'bullmq';
+import { JobsProcessor } from './jobs.processor';
+import { JobStatus } from './schemas/job.schema';
+
+describe('JobsProcessor (ACT-04)', () => {
+  let processor: JobsProcessor;
+
+  const mockJobsService = {
+    updateStatus: vi.fn().mockResolvedValue(undefined),
+  };
+  const mockAiGatewayService = {
+    analyze: vi.fn(),
+  };
+  const mockDocumentationService = {
+    create: vi.fn(),
+  };
+  const mockUsersService = {
+    findByIdWithToken: vi.fn(),
+    incrementAnalysisCount: vi.fn(),
+  };
+  const mockConfigService = {
+    get: vi.fn().mockReturnValue('dev_encryption_key_32_bytes_ok!!'),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUsersService.findByIdWithToken.mockResolvedValue({
+      _id: 'user-1',
+      githubToken: '',
+    });
+    processor = new JobsProcessor(
+      mockJobsService as any,
+      mockAiGatewayService as any,
+      mockDocumentationService as any,
+      mockUsersService as any,
+      mockConfigService as any,
+    );
+  });
+
+  it('debe marcar JobStatus.ERROR inmediatamente y lanzar UnrecoverableError ante errores 4xx', async () => {
+    mockAiGatewayService.analyze.mockRejectedValueOnce(
+      new HttpException(
+        { errorCode: 'REPO_NOT_FOUND', message: 'No encontrado' },
+        404,
+      ),
+    );
+
+    await expect(
+      processor.process({
+        data: { jobId: 'job-1', userId: 'user-1', repoUrl: 'https://github.com/a/b' },
+        attemptsMade: 0,
+        opts: { attempts: 2 },
+      } as any),
+    ).rejects.toThrow(UnrecoverableError);
+
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
+      'job-1',
+      JobStatus.ERROR,
+      { errorCode: 'REPO_NOT_FOUND', errorMessage: 'No encontrado' },
+    );
+  });
+
+  it('no debe marcar JobStatus.ERROR en intento intermedio de error 5xx reintentable', async () => {
+    mockAiGatewayService.analyze.mockRejectedValueOnce(
+      new HttpException(
+        { errorCode: 'AI_UNAVAILABLE', message: 'Temporalmente no disponible' },
+        503,
+      ),
+    );
+
+    await expect(
+      processor.process({
+        data: { jobId: 'job-2', userId: 'user-1', repoUrl: 'https://github.com/a/b' },
+        attemptsMade: 0,
+        opts: { attempts: 2 },
+      } as any),
+    ).rejects.toThrow(HttpException);
+
+    const errorCalls = mockJobsService.updateStatus.mock.calls.filter(
+      (call) => call[1] === JobStatus.ERROR,
+    );
+    expect(errorCalls).toHaveLength(0);
+  });
+
+  it('debe marcar JobStatus.ERROR en el último intento de error 5xx', async () => {
+    mockAiGatewayService.analyze.mockRejectedValueOnce(
+      new HttpException(
+        { errorCode: 'AI_TIMEOUT', message: 'Timeout' },
+        504,
+      ),
+    );
+
+    await expect(
+      processor.process({
+        data: { jobId: 'job-3', userId: 'user-1', repoUrl: 'https://github.com/a/b' },
+        attemptsMade: 1,
+        opts: { attempts: 2 },
+      } as any),
+    ).rejects.toThrow(HttpException);
+
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
+      'job-3',
+      JobStatus.ERROR,
+      { errorCode: 'AI_TIMEOUT', errorMessage: 'Timeout' },
+    );
+  });
+});
