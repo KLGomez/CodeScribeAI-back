@@ -9,11 +9,11 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { ConfigService } from '@nestjs/config';
-import { JwtService } from '@nestjs/jwt';
 import { Client, isNotionClientError, APIErrorCode } from '@notionhq/client';
 import * as crypto from 'crypto';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { encryptToken, decryptToken } from '../../common/utils/crypto.util';
+import { RedisService } from '../../common/redis/redis.service';
 import { NotionCallbackDto } from './dto/notion-callback.dto';
 
 export interface NotionPageSummary {
@@ -29,7 +29,7 @@ export class NotionIntegrationService {
   constructor(
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     private configService: ConfigService,
-    private jwtService: JwtService,
+    private redisService: RedisService,
   ) {}
 
   async getAuthUrl(user: UserDocument): Promise<{ url: string }> {
@@ -46,13 +46,11 @@ export class NotionIntegrationService {
       throw new BadRequestException('Configuración de Notion OAuth incompleta');
     }
 
-    const state = this.jwtService.sign(
-      {
-        sub: (user as any)._id.toString(),
-        purpose: 'notion-oauth',
-        nonce: crypto.randomBytes(16).toString('hex'),
-      },
-      { expiresIn: '10m' },
+    const state = crypto.randomBytes(32).toString('hex');
+    await this.redisService.set(
+      `notion:state:${state}`,
+      (user as any)._id.toString(),
+      600,
     );
 
     const url = `https://api.notion.com/v1/oauth/authorize?client_id=${clientId}&redirect_uri=${encodeURIComponent(
@@ -72,17 +70,12 @@ export class NotionIntegrationService {
       );
     }
 
-    let payload: any;
-    try {
-      payload = this.jwtService.verify(dto.state);
-    } catch {
+    const storedUserId = await this.redisService.getDel(`notion:state:${dto.state}`);
+    if (!storedUserId) {
       throw new BadRequestException('Parámetro state inválido o expirado');
     }
 
-    if (
-      payload.purpose !== 'notion-oauth' ||
-      payload.sub !== (user as any)._id.toString()
-    ) {
+    if (storedUserId !== (user as any)._id.toString()) {
       throw new BadRequestException(
         'El parámetro state no coincide con el usuario autenticado (posible ataque CSRF)',
       );

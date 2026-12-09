@@ -6,6 +6,10 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { GithubStrategy } from './strategies/github.strategy';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import {
+  GithubLoginGuard,
+  GithubCallbackGuard,
+} from './guards/github-oauth.guard';
 import { UsersModule } from '../users/users.module';
 
 @Module({
@@ -23,7 +27,13 @@ import { UsersModule } from '../users/users.module';
     UsersModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, GithubStrategy, JwtStrategy],
+  providers: [
+    AuthService,
+    GithubStrategy,
+    JwtStrategy,
+    GithubLoginGuard,
+    GithubCallbackGuard,
+  ],
   exports: [AuthService, JwtModule],
 })
 export class AuthModule {}

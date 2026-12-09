@@ -3,6 +3,7 @@ import { ValidationPipe, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { json, urlencoded } from 'express';
 import helmet from 'helmet';
+import * as crypto from 'crypto';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
@@ -10,6 +11,8 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
   const app = await NestFactory.create(AppModule);
+  app.enableShutdownHooks();
+
   const configService = app.get(ConfigService);
   const reflector = app.get(Reflector);
 
@@ -18,6 +21,20 @@ async function bootstrap() {
   if (trustProxy !== false && trustProxy !== undefined) {
     (app.getHttpAdapter().getInstance() as any).set('trust proxy', trustProxy);
   }
+
+  // Middleware de trazabilidad X-Request-Id
+  app.use((req: any, res: any, next: () => void) => {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' &&
+      incomingId.trim().length > 0 &&
+      incomingId.length <= 128
+        ? incomingId.trim()
+        : crypto.randomUUID();
+    req.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    next();
+  });
 
   // B-11: Limite global de payload para prevenir ataques DoS por cuerpos gigantes
   app.use(json({ limit: '1mb' }));
@@ -35,6 +52,7 @@ async function bootstrap() {
     origin: allowedOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposedHeaders: ['X-Request-Id'],
   });
 
   app.setGlobalPrefix('api');

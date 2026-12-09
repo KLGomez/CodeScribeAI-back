@@ -6,12 +6,18 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
 import { User, UserDocument } from './schemas/user.schema';
 import {
   Documentation,
   DocumentationDocument,
 } from '../documentation/schemas/documentation.schema';
 import { Job, JobDocument } from '../jobs/schemas/job.schema';
+import {
+  Repository,
+  RepositoryDocument,
+} from '../repository/schemas/repository.schema';
 import { ConfigService } from '@nestjs/config';
 import { encryptToken } from '../../common/utils/crypto.util';
 
@@ -24,6 +30,9 @@ export class UsersService {
     @InjectModel(Documentation.name)
     private documentationModel: Model<DocumentationDocument>,
     @InjectModel(Job.name) private jobModel: Model<JobDocument>,
+    @InjectModel(Repository.name)
+    private repositoryModel: Model<RepositoryDocument>,
+    @InjectQueue('analysis') private analysisQueue: Queue,
     private configService: ConfigService,
   ) {}
 
@@ -101,7 +110,9 @@ export class UsersService {
    * Elimina definitivamente la cuenta de un usuario y todos sus datos en cascada:
    * 1. Documentaciones generadas
    * 2. Trabajos (jobs) registrados
-   * 3. Documento del usuario
+   * 3. Repositorios registrados
+   * 4. Jobs del usuario en BullMQ
+   * 5. Documento del usuario
    */
   async deleteAccount(userId: string): Promise<void> {
     try {
@@ -123,7 +134,37 @@ export class UsersService {
         })
         .exec();
 
-      // 3. Eliminar el documento del usuario
+      // 3. Eliminar repositorios registrados del usuario
+      await this.repositoryModel
+        .deleteMany({
+          $or: [{ userId: targetUserId }, { userId }],
+        })
+        .exec();
+
+      // 4. Remover jobs pendientes/históricos del usuario en BullMQ
+      try {
+        const bullJobs = await this.analysisQueue.getJobs([
+          'waiting',
+          'delayed',
+          'completed',
+          'failed',
+        ]);
+        for (const bullJob of bullJobs) {
+          if (bullJob?.data?.userId?.toString() === userId.toString()) {
+            await bullJob.remove().catch((err) => {
+              this.logger.warn(
+                `No se pudo remover job ${bullJob.id} de BullMQ: ${err?.message}`,
+              );
+            });
+          }
+        }
+      } catch (queueErr: any) {
+        this.logger.warn(
+          `No se pudieron limpiar jobs en BullMQ para usuario ${userId}: ${queueErr?.message}`,
+        );
+      }
+
+      // 5. Eliminar el documento del usuario
       const deletedUser = await this.userModel.findByIdAndDelete(userId).exec();
       if (!deletedUser) {
         throw new NotFoundException(`Usuario con ID ${userId} no encontrado`);

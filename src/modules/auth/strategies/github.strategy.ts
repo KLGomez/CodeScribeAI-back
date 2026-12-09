@@ -14,7 +14,7 @@ export class GithubStrategy extends PassportStrategy(Strategy, 'github') {
       clientID: configService.get<string>('github.clientId'),
       clientSecret: configService.get<string>('github.clientSecret'),
       callbackURL: configService.get<string>('github.callbackUrl'),
-      scope: ['read:user', 'user:email', 'public_repo'],
+      scope: ['read:user', 'user:email'],
     });
   }
 

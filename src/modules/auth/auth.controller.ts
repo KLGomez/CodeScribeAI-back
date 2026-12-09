@@ -7,8 +7,8 @@ import {
   Body,
   UseGuards,
   UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
 import { Throttle } from '@nestjs/throttler';
 import { Response } from 'express';
 import * as crypto from 'crypto';
@@ -18,6 +18,10 @@ import { ConfigService } from '@nestjs/config';
 import { RedisService } from '../../common/redis/redis.service';
 import { Public } from '../../common/decorators/public.decorator';
 import { ExchangeCodeDto } from './dto/exchange-code.dto';
+import {
+  GithubLoginGuard,
+  GithubCallbackGuard,
+} from './guards/github-oauth.guard';
 
 @Controller('auth')
 export class AuthController {
@@ -31,7 +35,7 @@ export class AuthController {
   /** Step 1: redirect user to GitHub OAuth consent screen */
   @Public()
   @Get('github')
-  @UseGuards(AuthGuard('github'))
+  @UseGuards(GithubLoginGuard)
   githubLogin() {
     // Passport handles the redirect automatically
   }
@@ -39,7 +43,7 @@ export class AuthController {
   /** Step 2: GitHub redirects back here with ?code= */
   @Public()
   @Get('github/callback')
-  @UseGuards(AuthGuard('github'))
+  @UseGuards(GithubCallbackGuard)
   async githubCallback(@Req() req: any, @Res() res: Response) {
     const userId = (req.user as any)._id.toString();
     const code = crypto.randomBytes(32).toString('hex');
@@ -57,13 +61,10 @@ export class AuthController {
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('exchange')
   async exchangeCode(@Body() dto: ExchangeCodeDto) {
-    const userId = await this.redisService.get(`auth:code:${dto.code}`);
+    const userId = await this.redisService.getDel(`auth:code:${dto.code}`);
     if (!userId) {
       throw new UnauthorizedException('Código de autorización inválido o expirado');
     }
-
-    // Consumir inmediatamente el código para evitar cualquier reutilización
-    await this.redisService.del(`auth:code:${dto.code}`);
 
     const user = await this.usersService.findById(userId);
     if (!user) {
@@ -91,6 +92,15 @@ export class AuthController {
   @Throttle({ default: { limit: 50, ttl: 60000 } })
   @Post('demo')
   async demoLogin() {
+    const demoEnabled = this.configService.get<boolean>('ops.demoEnabled', false);
+    if (!demoEnabled) {
+      throw new ForbiddenException({
+        errorCode: 'DEMO_DISABLED',
+        message:
+          'El modo demo interactivo está disponible en /demo sin consumo de cuota. Iniciá sesión con GitHub para analizar repositorios públicos.',
+      });
+    }
+
     const randomSuffix = Math.random().toString(36).substring(2, 8);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 

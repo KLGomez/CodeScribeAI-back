@@ -8,12 +8,24 @@ export function validateProductionConfig(env: Record<string, string | undefined>
     'GITHUB_CLIENT_ID',
     'GITHUB_CLIENT_SECRET',
     'FRONTEND_URL',
+  ];
+
+  const notionKeys = [
     'NOTION_CLIENT_ID',
     'NOTION_CLIENT_SECRET',
     'NOTION_REDIRECT_URI',
   ];
+  const notionEnabled = env.NOTION_ENABLED === 'true';
+  const hasAnyNotionKey = notionKeys.some(
+    (key) => env[key] && env[key]!.trim() !== '',
+  );
+  const validateNotion = notionEnabled || hasAnyNotionKey;
 
-  for (const key of requiredKeys) {
+  const keysToValidate = validateNotion
+    ? [...requiredKeys, ...notionKeys]
+    : requiredKeys;
+
+  for (const key of keysToValidate) {
     if (!env[key] || env[key].trim() === '') {
       missing.push(key);
     }
@@ -47,13 +59,38 @@ export function validateProductionConfig(env: Record<string, string | undefined>
     );
   }
 
+  if (validateNotion) {
+    const notionRedirectUri = env.NOTION_REDIRECT_URI!;
+    let parsedNotionUrl: URL;
+    try {
+      parsedNotionUrl = new URL(notionRedirectUri);
+      if (!['http:', 'https:'].includes(parsedNotionUrl.protocol)) {
+        throw new Error('invalid protocol');
+      }
+    } catch {
+      throw new Error(
+        '[ConfigError] NOTION_REDIRECT_URI debe ser una URL válida (http o https)',
+      );
+    }
+    if (
+      parsedNotionUrl.hostname === 'localhost' ||
+      parsedNotionUrl.hostname === '127.0.0.1'
+    ) {
+      throw new Error(
+        '[ConfigError] NOTION_REDIRECT_URI no puede apuntar a localhost en producción',
+      );
+    }
+  }
+
   const KNOWN_PLACEHOLDERS = [
     'dev_jwt_secret_codescribe_local_only',
+    'dev_jwt_secret_codescribe_local_only_32_chars!',
     'fallback_secret_change_me',
     'super_secret_jwt_key_codescribe',
     'dev_ai_secret_codescribe_local_only',
     'shared_secret',
     'dev_encryption_key_32_bytes_ok!',
+    'dev_encryption_key_32_bytes_ok!!',
     '12345678901234567890123456789012',
     'tu_github_client_id',
     'tu_github_client_secret',
@@ -62,7 +99,7 @@ export function validateProductionConfig(env: Record<string, string | undefined>
     'tu_notion_client_secret',
   ];
 
-  for (const key of requiredKeys) {
+  for (const key of keysToValidate) {
     const val = env[key]!;
     const lower = val.toLowerCase();
     if (
@@ -72,7 +109,7 @@ export function validateProductionConfig(env: Record<string, string | undefined>
       lower.includes('placeholder')
     ) {
       throw new Error(
-        `[ConfigError] ${key} contiene un valor por defecto o placeholder no permitido en producción: "${val}"`,
+        `[ConfigError] ${key} contiene un valor por defecto o placeholder no permitido en producción`,
       );
     }
   }
@@ -89,6 +126,15 @@ export default () => {
   const jwtSecret = process.env.JWT_SECRET;
   const aiSecret = process.env.AI_SERVICE_SECRET;
   const encKey = process.env.GITHUB_TOKEN_ENCRYPTION_KEY;
+
+  if (encKey && encKey.trim() !== '') {
+    const keyBytes = Buffer.byteLength(encKey, 'utf8');
+    if (keyBytes !== 32) {
+      throw new Error(
+        `[ConfigError] GITHUB_TOKEN_ENCRYPTION_KEY debe medir exactamente 32 bytes (actual: ${keyBytes} bytes)`,
+      );
+    }
+  }
 
   return {
     port: parseInt(process.env.PORT, 10) || 3001,
@@ -112,11 +158,12 @@ export default () => {
         'http://localhost:3001/api/auth/github/callback',
     },
     notion: {
+      enabled: process.env.NOTION_ENABLED === 'true',
       clientId: process.env.NOTION_CLIENT_ID,
       clientSecret: process.env.NOTION_CLIENT_SECRET,
       redirectUri:
         process.env.NOTION_REDIRECT_URI ||
-        'http://localhost:5173/integrations/notion/callback',
+        'http://localhost:5173/auth/notion/callback',
     },
     redis: {
       host: process.env.REDIS_HOST || 'localhost',
@@ -128,7 +175,7 @@ export default () => {
       secret: aiSecret || 'dev_ai_secret_codescribe_local_only',
     },
     githubTokenEncryptionKey:
-      encKey || 'dev_encryption_key_32_bytes_ok!',
+      encKey && encKey.trim() !== '' ? encKey : 'dev_encryption_key_32_bytes_ok!!',
     throttle: {
       ttl: parseInt(process.env.THROTTLE_TTL, 10) || 60,
       limit: parseInt(process.env.THROTTLE_LIMIT, 10) || 100,
@@ -136,6 +183,16 @@ export default () => {
     demo: {
       analysisLimit: parseInt(process.env.DEMO_ANALYSIS_LIMIT, 10) || 2,
       dailyAnalysisLimit: parseInt(process.env.DEMO_DAILY_ANALYSIS_LIMIT, 10) || 50,
+    },
+    ops: {
+      pauseAnalyses: process.env.PAUSE_ANALYSES === 'true',
+      demoEnabled: process.env.DEMO_ENABLED === 'true',
+      maxDailyGlobalAnalyses: parseInt(process.env.MAX_DAILY_GLOBAL_ANALYSES || '40', 10),
+      maxDailyUsdCap: parseFloat(process.env.MAX_DAILY_USD_CAP || '2.0'),
+      maxMonthlyUsdCap: parseFloat(process.env.MAX_MONTHLY_USD_CAP || '20.0'),
+      estimatedCostPerAnalysisUsd: parseFloat(
+        process.env.ESTIMATED_COST_PER_ANALYSIS_USD || '0.05',
+      ),
     },
   };
 };

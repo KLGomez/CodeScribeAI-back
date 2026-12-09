@@ -1,4 +1,9 @@
-import { Injectable, OnModuleDestroy, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  OnModuleDestroy,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 
@@ -13,6 +18,7 @@ export class RedisService implements OnModuleDestroy {
     const host = this.configService.get<string>('redis.host', 'localhost');
     const port = this.configService.get<number>('redis.port', 6379);
     const password = this.configService.get<string>('redis.password');
+    const isProd = this.configService.get<string>('nodeEnv') === 'production';
 
     try {
       this.client = new Redis({
@@ -22,7 +28,13 @@ export class RedisService implements OnModuleDestroy {
         lazyConnect: true,
         maxRetriesPerRequest: 1,
         enableOfflineQueue: false,
-        retryStrategy: () => null, // No reintentar en bucle infinito si no hay Redis local
+        retryStrategy: isProd
+          ? (times) => Math.min(times * 500, 5000)
+          : () => null, // No reintentar en bucle infinito si no hay Redis local
+      });
+
+      this.client.on('ready', () => {
+        this.useFallback = false;
       });
 
       this.client.on('error', () => {
@@ -33,11 +45,24 @@ export class RedisService implements OnModuleDestroy {
     }
   }
 
+  private isProduction(): boolean {
+    return this.configService.get<string>('nodeEnv') === 'production';
+  }
+
+  isUsingFallback(): boolean {
+    return this.useFallback;
+  }
+
   private async ensureConnection(): Promise<boolean> {
-    if (this.useFallback || !this.client) return false;
-    if (this.client.status === 'ready') return true;
+    if (!this.client) return false;
+    if (this.client.status === 'ready') {
+      this.useFallback = false;
+      return true;
+    }
+    if (this.useFallback) return false;
     try {
       await this.client.connect();
+      this.useFallback = false;
       return true;
     } catch {
       this.useFallback = true;
@@ -45,8 +70,30 @@ export class RedisService implements OnModuleDestroy {
     }
   }
 
+  async ping(): Promise<boolean> {
+    if (!this.client) return false;
+    try {
+      if (this.client.status !== 'ready') {
+        if (this.client.status === 'wait') {
+          await this.client.connect();
+        } else {
+          return false;
+        }
+      }
+      const pong = await this.client.ping();
+      if (pong === 'PONG') {
+        this.useFallback = false;
+        return true;
+      }
+      return false;
+    } catch {
+      this.useFallback = true;
+      return false;
+    }
+  }
+
   async get(key: string): Promise<string | null> {
-    if (await this.ensureConnection() && this.client) {
+    if ((await this.ensureConnection()) && this.client) {
       try {
         return await this.client.get(key);
       } catch {
@@ -63,8 +110,70 @@ export class RedisService implements OnModuleDestroy {
     return item.value;
   }
 
+  async getDel(key: string): Promise<string | null> {
+    if ((await this.ensureConnection()) && this.client) {
+      try {
+        return await this.client.getdel(key);
+      } catch {
+        this.useFallback = true;
+      }
+    }
+
+    if (this.isProduction()) {
+      throw new ServiceUnavailableException({
+        errorCode: 'REDIS_UNAVAILABLE',
+        message: 'Servicio de estado temporalmente no disponible. Intenta nuevamente.',
+      });
+    }
+
+    const item = this.memoryFallback.get(key);
+    if (!item) return null;
+    this.memoryFallback.delete(key);
+    if (item.expiresAt && Date.now() > item.expiresAt) {
+      return null;
+    }
+    return item.value;
+  }
+
+  async incrWithExpire(key: string, ttlSeconds: number): Promise<number> {
+    if ((await this.ensureConnection()) && this.client) {
+      try {
+        const res = await this.client
+          .multi()
+          .incr(key)
+          .expire(key, ttlSeconds)
+          .exec();
+        const firstErr = res?.[0]?.[0];
+        if (firstErr) {
+          throw firstErr;
+        }
+        return Number(res?.[0]?.[1] ?? 0);
+      } catch {
+        this.useFallback = true;
+      }
+    }
+
+    if (this.isProduction()) {
+      throw new ServiceUnavailableException({
+        errorCode: 'REDIS_UNAVAILABLE',
+        message: 'Servicio de cuotas temporalmente no disponible. Intenta nuevamente.',
+      });
+    }
+
+    const now = Date.now();
+    const existing = this.memoryFallback.get(key);
+    const isValid = existing && (!existing.expiresAt || now <= existing.expiresAt);
+    const current = isValid ? parseInt(existing.value || '0', 10) || 0 : 0;
+    const nextVal = current + 1;
+    this.memoryFallback.set(key, {
+      value: nextVal.toString(),
+      expiresAt: now + ttlSeconds * 1000,
+    });
+    return nextVal;
+  }
+
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
-    if (await this.ensureConnection() && this.client) {
+    if ((await this.ensureConnection()) && this.client) {
       try {
         if (ttlSeconds) {
           await this.client.set(key, value, 'EX', ttlSeconds);
@@ -85,7 +194,7 @@ export class RedisService implements OnModuleDestroy {
 
   async del(key: string): Promise<number> {
     let result = 0;
-    if (await this.ensureConnection() && this.client) {
+    if ((await this.ensureConnection()) && this.client) {
       try {
         result = await this.client.del(key);
       } catch {
@@ -100,7 +209,7 @@ export class RedisService implements OnModuleDestroy {
   }
 
   async incr(key: string): Promise<number> {
-    if (await this.ensureConnection() && this.client) {
+    if ((await this.ensureConnection()) && this.client) {
       try {
         return await this.client.incr(key);
       } catch {
@@ -115,7 +224,7 @@ export class RedisService implements OnModuleDestroy {
   }
 
   async expire(key: string, ttlSeconds: number): Promise<number> {
-    if (await this.ensureConnection() && this.client) {
+    if ((await this.ensureConnection()) && this.client) {
       try {
         return await this.client.expire(key, ttlSeconds);
       } catch {

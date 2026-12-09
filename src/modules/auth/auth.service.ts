@@ -11,6 +11,7 @@ export class AuthService {
       sub: (user as any)._id.toString(),
       username: user.username,
       avatarUrl: user.avatarUrl,
+      typ: 'access',
     };
     return this.jwtService.sign(payload);
   }
