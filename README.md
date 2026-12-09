@@ -7,24 +7,24 @@
 ## 🚀 Descripción del Proyecto
 
 El **Backend de CodeScribe AI** gestiona el ciclo de vida completo de análisis, autenticación, persistencia y exportación de documentación técnica:
-- **Autenticación Segura y Modo Demo:** Flujo OAuth 2.0 con GitHub mediante canje de código efímero de un solo uso (32 bytes, TTL 60 s en Redis) para evitar exposición de JWT en la URL. Modo Demo con cuentas efímeras aisladas (TTL 24 h en Redis) y cuota de 2 análisis.
-- **Cifrado Simétrico Autenticado (AES-256-GCM):** Almacenamiento seguro de tokens personales de GitHub y Notion en base de datos (`select: false`), con soporte retrocompatible para descifrado de registros antiguos.
-- **Encolamiento Asíncrono con BullMQ y Redis:** Procesamiento resiliente en segundo plano con reintentos y retroceso exponencial hacia el microservicio de IA.
-- **Streaming en Tiempo Real con Server-Sent Events (SSE):** Emisión continua de progreso en porcentaje y etapas (`fetching_repo`, `analyzing_structure`, `generating_docs`, `saving_documentation`), con autorización estricta por token JWT en cabecera `Authorization: Bearer <token>`.
-- **Integración Nativa con Notion:** Flujo OAuth público donde los tokens de Notion residen exclusivamente en el backend; endpoints para listar páginas autorizadas y exportación estructurada respetando los límites de bloques de Notion (máximo 100 bloques por lote y 2.000 caracteres por bloque de texto).
-- **Protección y Rate Limiting:** Guard global `ThrottlerGuard` activo, validación estricta de propiedad de jobs y documentos, y validación estricta de secretos en arranque de producción.
+- **Autenticación Segura y Modo Demo:** Flujo OAuth 2.0 con GitHub protegido contra CSRF (`state` en Redis + cookie `HttpOnly; SameSite=Lax`) mediante canje atómico (`GETDEL`) de código efímero de un solo uso (32 bytes, TTL 60 s en Redis) para evitar exposición de JWT en la URL. El endpoint `POST /api/auth/demo` permanece deshabilitado por defecto (`DEMO_ENABLED=false`) para priorizar el demo estático curado sin consumo de cuota.
+- **Cifrado Simétrico Autenticado (AES-256-GCM):** Almacenamiento seguro de tokens personales de GitHub y Notion en base de datos (`select: false`), con validación estricta de clave de 32 bytes y soporte retrocompatible para descifrado de registros antiguos.
+- **Encolamiento Asíncrono con BullMQ y Redis:** Procesamiento resiliente en segundo plano (`concurrency: 3`) con reintentos selectivos (sin reintentar errores `4xx`), idempotencia de jobs activos, kill-switch (`PAUSE_ANALYSES` / `ops:pause_analyses`) y topes operativos diarios/mensuales fail-closed en producción.
+- **Streaming en Tiempo Real con Server-Sent Events (SSE):** Emisión continua de progreso en porcentaje y etapas (`conectando`, `leyendo_repositorio`, `generando_documentacion`, `guardando`, `completado`), con cabeceras `X-Accel-Buffering: no` y `Cache-Control: no-cache`, y autorización estricta por token JWT en cabecera `Authorization: Bearer <token>`.
+- **Integración Nativa con Notion (Opcional):** Flujo OAuth público protegido con `state` opaco en Redis (TTL 600 s) donde los tokens de Notion residen exclusivamente en el backend; en producción solo se exige si `NOTION_ENABLED=true` o si se configuran claves parciales.
+- **Protección, Observabilidad y Rate Limiting:** Guard global `ThrottlerGuard` activo, trazabilidad `X-Request-Id`, endpoints `/api/health`, `/api/ready` y `/api/ops/summary`, y validación estricta de secretos en arranque de producción sin exponer valores sensibles en logs.
 
 ---
 
 ## 🛠️ Stack Tecnológico
 
 - **Framework:** [NestJS](https://nestjs.com/) v12.0
-- **Runtime:** Node.js (v22) con TypeScript
+- **Runtime:** Node.js (v24) con TypeScript
 - **Base de Datos NoSQL:** MongoDB 7.0 + Mongoose 9.10
 - **Cola de Mensajes & Caché:** Redis 7.0 + BullMQ 6.3 + ioredis 6.0
 - **Seguridad & Autenticación:** Passport.js (`passport-github2`, `passport-jwt`), Helmet, `@nestjs/throttler`, cifrado nativo autenticado (AES-256-GCM)
 - **Integración Externa:** `@notionhq/client`, `@tryfabric/martian`
-- **Pruebas y Calidad:** Vitest 4.1, Oxlint
+- **Pruebas y Calidad:** Vitest 5, Oxlint
 
 ---
 
@@ -40,19 +40,25 @@ El **Backend de CodeScribe AI** gestiona el ciclo de vida completo de análisis,
 | `REDIS_PORT` | `6379` | No | Puerto de Redis (default: `6379`). |
 | `REDIS_PASSWORD` | String secreto | No | Contraseña de autenticación de Redis (recomendada en producción). |
 | `AI_SERVICE_URL` | URL interna (ej: `http://ai-service:8000`) | **Sí** | URL del microservicio de IA (comunicación interna). |
-| `AI_SERVICE_SECRET` | String (>= 16 caracteres) | **Sí** | Clave compartida para la cabecera `X-Internal-Secret`. |
+| `AI_SERVICE_SECRET` | String (>= 16 caracteres) | **Sí** | Clave compartida para `X-Internal-Secret` (AI Service y `/api/ops/summary`). |
 | `JWT_SECRET` | String (>= 32 caracteres) | **Sí** | Clave secreta para firmar y verificar tokens JWT. |
 | `JWT_EXPIRES_IN` | `7d` | No | Tiempo de expiración de tokens JWT de sesión (default: `7d`). |
 | `GITHUB_CLIENT_ID` | String | **Sí** | Client ID de la GitHub OAuth App de producción. |
 | `GITHUB_CLIENT_SECRET` | String secreto | **Sí** | Client Secret de la GitHub OAuth App de producción. |
 | `GITHUB_CALLBACK_URL` | URL | **Sí** | URL de callback registrada en GitHub (ej: `https://api.../api/auth/github/callback`). |
-| `GITHUB_TOKEN_ENCRYPTION_KEY` | String (exactamente 32 chars) | **Sí** | Clave criptográfica para cifrado AES-256-GCM de tokens de GitHub. |
-| `GITHUB_FALLBACK_TOKEN` | Token personal GitHub | No | Token del servidor con permisos de lectura para análisis en modo demo. |
-| `NOTION_CLIENT_ID` | UUID / String | **Sí** | Client ID de la integración pública OAuth de Notion. |
-| `NOTION_CLIENT_SECRET` | String secreto | **Sí** | Client Secret de la integración pública OAuth de Notion. |
-| `NOTION_REDIRECT_URI` | URL | **Sí** | Redirect URI autorizada en Notion (ej: `https://codescribe.../auth/notion/callback`). |
+| `GITHUB_TOKEN_ENCRYPTION_KEY` | String (exactamente 32 bytes) | **Sí** | Clave criptográfica para cifrado AES-256-GCM de tokens de GitHub. |
+| `NOTION_ENABLED` | `true` / `false` | No | Habilita validación obligatoria de credenciales Notion en producción (default: `false`). |
+| `NOTION_CLIENT_ID` | UUID / String | Si `NOTION_ENABLED=true` | Client ID de la integración pública OAuth de Notion. |
+| `NOTION_CLIENT_SECRET` | String secreto | Si `NOTION_ENABLED=true` | Client Secret de la integración pública OAuth de Notion. |
+| `NOTION_REDIRECT_URI` | URL | Si `NOTION_ENABLED=true` | Redirect URI autorizada en Notion (default dev: `http://localhost:5173/auth/notion/callback`). |
+| `PAUSE_ANALYSES` | `true` / `false` | No | Kill-switch de análisis (`503 SERVICE_PAUSED`, default: `false`). |
+| `DEMO_ENABLED` | `true` / `false` | No | Habilita `POST /api/auth/demo` (default: `false`, retorna `403 DEMO_DISABLED`). |
+| `MAX_DAILY_GLOBAL_ANALYSES` | `40` | No | Tope global diario de análisis (default: `40`). |
+| `MAX_DAILY_USD_CAP` | `2.0` | No | Tope diario estimado en USD (default: `2.0`). |
+| `MAX_MONTHLY_USD_CAP` | `20.0` | No | Tope mensual estimado en USD (default: `20.0`). |
+| `ESTIMATED_COST_PER_ANALYSIS_USD` | `0.05` | No | Costo estimado por análisis en USD (default: `0.05`). |
 | `THROTTLE_TTL` | Segundos (`60`) | No | Ventana de tiempo para el limitador de peticiones (default: `60`). |
-| `THROTTLE_LIMIT` | Número (`10`) | No | Máximo de peticiones por IP en la ventana TTL (default: `10`). |
+| `THROTTLE_LIMIT` | Número (`100`) | No | Máximo de peticiones por IP en la ventana TTL (default: `100`). |
 
 ---
 
@@ -62,26 +68,28 @@ Todos los endpoints exponen el prefijo `/api`:
 
 | Verbo | Ruta | Auth | Descripción |
 |---|---|:---:|---|
-| `GET` | `/api/health` | Pública | Chequeo de salud del servicio y conectividad activa con MongoDB. |
-| `POST` | `/api/auth/demo` | Pública | Genera una sesión demo efímera (TTL 24 h, cuota de 2 análisis). |
-| `GET` | `/api/auth/github` | Pública | Inicia el flujo de autenticación con GitHub OAuth 2.0. |
-| `GET` | `/api/auth/github/callback` | Pública | Callback de GitHub. Genera un código de un solo uso en Redis y redirige al front. |
-| `POST` | `/api/auth/exchange` | Pública (Throttle) | Canjea el código de un solo uso por `{ token, user }`. Invalida el código tras su uso. |
+| `GET` | `/api/health` | Pública | Chequeo de liveness del servicio y conectividad activa con MongoDB. |
+| `GET` | `/api/ready` | Pública | Chequeo de readiness (`503` si MongoDB o Redis no responden). |
+| `GET` | `/api/ops/summary` | `X-Internal-Secret` | Resumen operativo de salud, conteos diarios/mensuales y cola BullMQ. |
+| `POST` | `/api/auth/demo` | Pública | Genera una sesión demo efímera si `DEMO_ENABLED=true` (`403 DEMO_DISABLED` por defecto). |
+| `GET` | `/api/auth/github` | Pública | Inicia el flujo de autenticación con GitHub OAuth 2.0 con protección CSRF. |
+| `GET` | `/api/auth/github/callback` | Pública | Callback de GitHub. Valida `state`, guarda código de un solo uso en Redis y redirige al front. |
+| `POST` | `/api/auth/exchange` | Pública (Throttle) | Canjea atómicamente (`getDel`) el código de un solo uso por `{ token, user }`. |
 | `GET` | `/api/auth/me` | JWT | Retorna el perfil y cuotas del usuario autenticado actual. |
-| `POST` | `/api/jobs` | JWT | Encola un nuevo análisis de repositorio `{ repoUrl }`. Valida cuotas y límites. |
+| `POST` | `/api/jobs` | JWT | Encola un nuevo análisis `{ repoUrl }` con idempotencia, kill-switch y topes globales. |
 | `GET` | `/api/jobs/:id` | JWT | Consulta el estado, progreso y errores tipificados del job (valida propiedad). |
 | `GET` | `/api/jobs/:id/stream` | JWT | Stream de Server-Sent Events (SSE) con progreso y etapas en tiempo real. |
 | `GET` | `/api/documentation` | JWT | Lista las documentaciones pertenecientes al usuario en sesión. |
 | `GET` | `/api/documentation/:id` | JWT | Retorna el contenido de la documentación técnica y metadatos de alcance. |
-| `DELETE` | `/api/documentation/:id` | JWT | Elimina permanentemente una documentación perteneciente al usuario. |
-| `GET` | `/api/integrations/notion/auth-url` | JWT | Genera la URL de autorización OAuth de Notion con state firmado. |
-| `POST` | `/api/integrations/notion/callback` | JWT | Canjea el código de Notion, guarda el token cifrado y vincula el workspace. |
+| `DELETE` | `/api/documentation/:id` | JWT | Elimina permanentemente una documentación y libera cuota de `analysisCount`. |
+| `GET` | `/api/integrations/notion/auth-url` | JWT | Genera la URL de autorización OAuth de Notion con `state` opaco en Redis. |
+| `POST` | `/api/integrations/notion/callback` | JWT | Valida `state` atómicamente, canjea código de Notion y guarda token cifrado. |
 | `GET` | `/api/integrations/notion/status` | JWT | Informa si el usuario tiene conectado un espacio de Notion `{ connected, workspaceName }`. |
 | `GET` | `/api/integrations/notion/pages` | JWT | Lista las páginas de Notion compartidas con la integración. |
 | `DELETE` | `/api/integrations/notion` | JWT | Desvincula y elimina las credenciales almacenadas de Notion. |
 | `POST` | `/api/export/notion` | JWT | Exporta una documentación como página estructurada en Notion. |
-| `GET` | `/api/users/profile` | JWT | Consulta la información detallada del perfil y conteo de análisis. |
-| `DELETE` | `/api/users/account` | JWT | Elimina la cuenta del usuario y todas sus documentaciones asociadas. |
+| `GET` | `/api/users/me` | JWT | Consulta la información detallada del perfil y conteo de análisis. |
+| `DELETE` | `/api/users/me` | JWT | Elimina en cascada la cuenta, documentaciones, jobs, repositorios y cola BullMQ. |
 
 ---
 

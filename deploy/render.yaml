@@ -1,0 +1,86 @@
+# Blueprint para despliegue 100% gratuito ($0.00/mes sin tarjeta) en Render Free
+# Complementar con:
+#   - Frontend SPA: Cloudflare Pages o Vercel Hobby ($0)
+#   - Base de datos: MongoDB Atlas M0 ($0, 512 MB)
+#   - Redis: Redis Cloud Essentials Free ($0, 30 MB, sin tope mensual de 500k comandos)
+#   - IA: Google Gemini API Free Tier ($0)
+
+services:
+  - type: web
+    name: codescribe-ai-service
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    # Si se usa desde el repo CodeScribeAI-motor-ai directamente
+    healthCheckPath: /ready
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_FALLBACK_MODELS
+        value: gemini-3.6-flash,gemini-3.5-flash-lite
+      - key: GEMINI_MAX_OUTPUT_TOKENS
+        value: "8192"
+      - key: ANALYSIS_TIMEOUT_SECONDS
+        value: "300"
+      - key: PAUSE_ANALYSES
+        value: "false"
+      - key: AI_SERVICE_SECRET
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: MAX_CONCURRENT_ANALYSES
+        value: "2"
+      - key: MAX_FILES_PER_REPO
+        value: "40"
+
+  - type: web
+    name: codescribe-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3001"
+      - key: FRONTEND_URL
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: REDIS_HOST
+        sync: false
+      - key: REDIS_PORT
+        sync: false
+      - key: REDIS_PASSWORD
+        sync: false
+      - key: AI_SERVICE_URL
+        sync: false
+      - key: AI_SERVICE_SECRET
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_CALLBACK_URL
+        sync: false
+      - key: GITHUB_TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: NOTION_ENABLED
+        value: "false"
+      - key: PAUSE_ANALYSES
+        value: "false"
+      - key: DEMO_ENABLED
+        value: "false"
+      - key: MAX_DAILY_GLOBAL_ANALYSES
+        value: "40"
+      - key: MAX_DAILY_USD_CAP
+        value: "2.0"
+      - key: MAX_MONTHLY_USD_CAP
+        value: "20.0"
