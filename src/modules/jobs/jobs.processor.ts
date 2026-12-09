@@ -1,6 +1,6 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Job as BullJob } from 'bullmq';
-import { Logger } from '@nestjs/common';
+import { Job as BullJob, UnrecoverableError } from 'bullmq';
+import { HttpException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JobsService } from './jobs.service';
 import { JobStatus } from './schemas/job.schema';
@@ -14,9 +14,14 @@ interface AnalysisJobData {
   jobId: string;
   userId: string;
   repoUrl: string;
+  requestId?: string;
 }
 
-@Processor('analysis')
+@Processor('analysis', {
+  concurrency: 3,
+  lockDuration: 420000,
+  stalledInterval: 60000,
+})
 export class JobsProcessor extends WorkerHost {
   private readonly logger = new Logger(JobsProcessor.name);
 
@@ -31,7 +36,7 @@ export class JobsProcessor extends WorkerHost {
   }
 
   async process(job: BullJob<AnalysisJobData>): Promise<void> {
-    const { jobId, userId, repoUrl } = job.data;
+    const { jobId, userId, repoUrl, requestId } = job.data;
     const startTime = Date.now();
 
     this.logger.log(`Iniciando procesamiento de job ${jobId} para ${repoUrl}`);
@@ -45,7 +50,7 @@ export class JobsProcessor extends WorkerHost {
     try {
       const user = await this.usersService.findByIdWithToken(userId);
       if (!user) {
-        throw new Error('Usuario asociado al trabajo no encontrado');
+        throw new UnrecoverableError('Usuario asociado al trabajo no encontrado');
       }
 
       const key = this.configService.get<string>('githubTokenEncryptionKey');
@@ -62,6 +67,7 @@ export class JobsProcessor extends WorkerHost {
         githubToken,
         userId,
         jobId,
+        requestId: requestId || jobId,
       });
 
       // Etapa 3: Generando documentación con Gemini
@@ -109,24 +115,39 @@ export class JobsProcessor extends WorkerHost {
       let errorMessage =
         'El servicio de análisis no está disponible temporalmente. Por favor, reintenta más tarde.';
 
-      // Mapear respuestas tipificadas del motor de IA
+      const httpStatus: number | undefined =
+        error instanceof HttpException
+          ? error.getStatus()
+          : (error?.status ?? error?.response?.status);
+
+      const httpResponse =
+        error instanceof HttpException ? error.getResponse() : undefined;
+
+      // Mapear respuestas tipificadas de AiGatewayService o del motor de IA
       const detail = error?.response?.data?.detail;
-      if (detail && typeof detail === 'object') {
+      if (httpResponse && typeof httpResponse === 'object') {
+        const respObj = httpResponse as Record<string, any>;
+        errorCode = respObj.errorCode || respObj.code || errorCode;
+        errorMessage = respObj.message || errorMessage;
+      } else if (typeof httpResponse === 'string') {
+        errorMessage = httpResponse;
+      } else if (detail && typeof detail === 'object') {
         errorCode = detail.code || errorCode;
         errorMessage = detail.message || errorMessage;
       } else if (typeof detail === 'string') {
         errorMessage = detail;
-      } else if (error?.status === 429 || error?.response?.status === 429) {
+      } else if (httpStatus === 429) {
         errorCode = 'GITHUB_RATE_LIMIT';
         errorMessage =
           'GitHub ha limitado temporalmente las consultas. Por favor, espera unos minutos o inicia sesión con tu cuenta.';
-      } else if (error?.status === 404 || error?.response?.status === 404) {
+      } else if (httpStatus === 404) {
         errorCode = 'REPO_NOT_FOUND';
         errorMessage =
           'El repositorio solicitado no existe o no tienes permisos para acceder a él.';
-      } else if (error?.status === 422 || error?.response?.status === 422) {
+      } else if (httpStatus === 422) {
         errorCode = 'REPO_EMPTY';
-        errorMessage = 'El repositorio está vacío o no contiene código fuente válido para analizar.';
+        errorMessage =
+          'El repositorio está vacío o no contiene código fuente válido para analizar.';
       } else if (
         error?.code === 'ECONNABORTED' ||
         error?.message?.toLowerCase().includes('timeout')
@@ -135,10 +156,25 @@ export class JobsProcessor extends WorkerHost {
         errorMessage = 'El tiempo de espera para generar la documentación ha expirado.';
       }
 
-      await this.jobsService.updateStatus(jobId, JobStatus.ERROR, {
-        errorCode,
-        errorMessage,
-      });
+      const isClientError =
+        typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500;
+      const isUnrecoverable =
+        error instanceof UnrecoverableError ||
+        isClientError ||
+        errorCode === 'SERVICE_PAUSED';
+      const maxAttempts = job.opts?.attempts ?? 1;
+      const isLastAttempt = job.attemptsMade + 1 >= maxAttempts;
+
+      if (isUnrecoverable || isLastAttempt) {
+        await this.jobsService.updateStatus(jobId, JobStatus.ERROR, {
+          errorCode,
+          errorMessage,
+        });
+      }
+
+      if (isUnrecoverable && !(error instanceof UnrecoverableError)) {
+        throw new UnrecoverableError(errorMessage);
+      }
 
       throw error;
     }

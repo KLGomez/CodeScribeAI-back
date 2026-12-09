@@ -8,7 +8,7 @@ export class Documentation {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'Job', required: true })
+  @Prop({ type: Types.ObjectId, ref: 'Job', required: true, unique: true })
   jobId: Types.ObjectId;
 
   @Prop({ required: true })

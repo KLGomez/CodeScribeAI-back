@@ -39,6 +39,7 @@ import { RedisModule } from './common/redis/redis.module';
         },
       }),
     }),
+    BullModule.registerQueue({ name: 'analysis' }),
     DatabaseModule,
     AuthModule,
     UsersModule,

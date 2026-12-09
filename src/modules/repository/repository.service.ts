@@ -15,11 +15,21 @@ export class RepositoryService {
     return { owner: match[1], name: match[2].replace(/\.git$/, '') };
   }
 
-  async findOrCreate(userId: string, url: string): Promise<RepositoryDocument> {
+  async findOrCreate(
+    userId: string,
+    url: string,
+    expiresAt?: Date,
+  ): Promise<RepositoryDocument> {
     const { owner, name } = this.parseGithubUrl(url);
+    const update: Record<string, any> = {
+      $setOnInsert: { userId: new Types.ObjectId(userId), url, owner, name },
+    };
+    if (expiresAt) {
+      update.$set = { expiresAt };
+    }
     return this.repoModel.findOneAndUpdate(
       { userId: new Types.ObjectId(userId), url },
-      { $setOnInsert: { userId: new Types.ObjectId(userId), url, owner, name } },
+      update,
       { upsert: true, new: true },
     );
   }

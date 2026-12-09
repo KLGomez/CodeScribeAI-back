@@ -5,6 +5,7 @@ import {
   Param,
   Body,
   Sse,
+  Res,
   UseGuards,
   MessageEvent,
   BadRequestException,
@@ -12,6 +13,7 @@ import {
   ForbiddenException,
   Logger,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { Observable, interval, switchMap, map, takeWhile, finalize } from 'rxjs';
 import { Throttle, SkipThrottle } from '@nestjs/throttler';
 import { Types } from 'mongoose';
@@ -66,6 +68,7 @@ export class JobsController {
   async stream(
     @Param('id') id: string,
     @CurrentUser() user: UserDocument,
+    @Res({ passthrough: true }) res?: Response,
   ): Promise<Observable<MessageEvent>> {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Formato de ID de trabajo inválido');
@@ -85,6 +88,9 @@ export class JobsController {
       throw new ForbiddenException('Has alcanzado el límite de 3 conexiones de streaming simultáneas');
     }
     this.activeStreamsByUser.set(userId, active + 1);
+
+    res?.setHeader('X-Accel-Buffering', 'no');
+    res?.setHeader('Cache-Control', 'no-cache');
 
     return interval(2000).pipe(
       switchMap(() => this.jobsService.findById(id)),

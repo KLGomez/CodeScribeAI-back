@@ -1,4 +1,4 @@
-import { Controller, Post, Body, UseGuards } from '@nestjs/common';
+import { Controller, Post, Body, Req, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -20,10 +20,19 @@ export class RepositoryController {
   async analyze(
     @Body() dto: AnalyzeRepoDto,
     @CurrentUser() user: UserDocument,
+    @Req() req: any,
   ) {
     const userId = (user as any)._id.toString();
-    await this.repoService.findOrCreate(userId, dto.repoUrl);
-    const job = await this.jobsService.create(userId, dto.repoUrl);
+    await this.repoService.findOrCreate(
+      userId,
+      dto.repoUrl,
+      user.isDemo ? user.expiresAt : undefined,
+    );
+    const job = await this.jobsService.create(
+      userId,
+      dto.repoUrl,
+      req?.requestId,
+    );
     return { jobId: (job as any)._id, status: job.status };
   }
 }

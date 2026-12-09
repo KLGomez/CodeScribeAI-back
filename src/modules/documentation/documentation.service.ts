@@ -12,6 +12,8 @@ import {
   Documentation,
   DocumentationDocument,
 } from './schemas/documentation.schema';
+import { User, UserDocument } from '../users/schemas/user.schema';
+
 @Injectable()
 export class DocumentationService {
   private readonly logger = new Logger(DocumentationService.name);
@@ -19,6 +21,8 @@ export class DocumentationService {
   constructor(
     @InjectModel(Documentation.name)
     private docModel: Model<DocumentationDocument>,
+    @InjectModel(User.name)
+    private userModel: Model<UserDocument>,
   ) {}
 
   /**
@@ -99,6 +103,15 @@ export class DocumentationService {
 
     // 3. Borrado Físico Definitivo en MongoDB (sin borrado lógico)
     await this.docModel.findByIdAndDelete(id).exec();
+
+    // 4. Decrementar analysisCount de forma segura (sin bajar de 0) para liberar cuota
+    await this.userModel
+      .updateOne(
+        { _id: doc.userId, analysisCount: { $gt: 0 } },
+        { $inc: { analysisCount: -1 } },
+      )
+      .exec();
+
     this.logger.log(`Documentación ${id} eliminada físicamente de MongoDB por usuario ${userId}`);
 
     return {

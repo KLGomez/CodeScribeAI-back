@@ -2,6 +2,9 @@ import {
   Injectable,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
+  HttpException,
+  HttpStatus,
   OnApplicationBootstrap,
   Logger,
 } from '@nestjs/common';
@@ -56,10 +59,38 @@ export class JobsService implements OnApplicationBootstrap {
     }
   }
 
-  async create(userId: string, repoUrl: string): Promise<JobDocument> {
+  async create(
+    userId: string,
+    repoUrl: string,
+    requestId?: string,
+  ): Promise<JobDocument> {
+    // Kill-switch operativo
+    const pauseFlag = this.configService.get<boolean>('ops.pauseAnalyses', false);
+    const redisPause = await this.redisService.get('ops:pause_analyses');
+    if (pauseFlag || redisPause === '1') {
+      throw new ServiceUnavailableException({
+        errorCode: 'SERVICE_PAUSED',
+        message: 'El servicio de análisis está pausado temporalmente por mantenimiento.',
+      });
+    }
+
     const user = await this.usersService.findById(userId);
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
+    }
+
+    // Idempotencia: retornar job activo existente (QUEUED o PROCESSING) para evitar cobro duplicado
+    const existingJob = await this.jobModel
+      .findOne({
+        userId: new Types.ObjectId(userId),
+        repoUrl,
+        status: { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
+      })
+      .sort({ createdAt: -1 })
+      .exec();
+
+    if (existingJob) {
+      return existingJob;
     }
 
     // B-5: Verificaciones de cuotas para usuarios en Modo Demo
@@ -88,10 +119,7 @@ export class JobsService implements OnApplicationBootstrap {
         });
       }
 
-      const newDailyCount = await this.redisService.incr(dailyKey);
-      if (newDailyCount === 1) {
-        await this.redisService.expire(dailyKey, 86400 * 2);
-      }
+      await this.redisService.incrWithExpire(dailyKey, 86400 * 2);
     } else {
       // Verificación de cuota de plan gratuito
       const FREE_LIMIT = 5;
@@ -103,6 +131,65 @@ export class JobsService implements OnApplicationBootstrap {
       }
     }
 
+    // Tope global diario y mensual operativo (fail-closed en producción vía incrWithExpire)
+    const maxDailyGlobalAnalyses = this.configService.get<number>(
+      'ops.maxDailyGlobalAnalyses',
+      40,
+    );
+    const maxDailyUsdCap = this.configService.get<number>('ops.maxDailyUsdCap', 2.0);
+    const maxMonthlyUsdCap = this.configService.get<number>(
+      'ops.maxMonthlyUsdCap',
+      20.0,
+    );
+    const estimatedCostPerAnalysisUsd = this.configService.get<number>(
+      'ops.estimatedCostPerAnalysisUsd',
+      0.05,
+    );
+
+    const safeCost =
+      estimatedCostPerAnalysisUsd > 0 ? estimatedCostPerAnalysisUsd : 0.05;
+    const effectiveDailyCap = Math.min(
+      maxDailyGlobalAnalyses,
+      Math.floor(maxDailyUsdCap / safeCost),
+    );
+    const effectiveMonthlyCap = Math.floor(maxMonthlyUsdCap / safeCost);
+
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10);
+    const month = now.toISOString().slice(0, 7);
+    const dailyGlobalKey = `ops:daily_analyses:${today}`;
+    const monthlyGlobalKey = `ops:monthly_analyses:${month}`;
+
+    const dailyCount = await this.redisService.incrWithExpire(
+      dailyGlobalKey,
+      86400 * 2,
+    );
+    if (dailyCount > effectiveDailyCap) {
+      throw new HttpException(
+        {
+          errorCode: 'DAILY_CAP_REACHED',
+          message:
+            'Se ha alcanzado el límite operativo diario global de análisis. Por favor, intenta nuevamente mañana.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const monthlyCount = await this.redisService.incrWithExpire(
+      monthlyGlobalKey,
+      86400 * 35,
+    );
+    if (monthlyCount > effectiveMonthlyCap) {
+      throw new HttpException(
+        {
+          errorCode: 'DAILY_CAP_REACHED',
+          message:
+            'Se ha alcanzado el límite operativo mensual de análisis. Por favor, intenta nuevamente más tarde.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     const job = await this.jobModel.create({
       userId: new Types.ObjectId(userId),
       repoUrl,
@@ -111,24 +198,41 @@ export class JobsService implements OnApplicationBootstrap {
       expiresAt: user.expiresAt, // Limpieza automática TTL si es usuario demo
     });
 
-    // B-8: Opciones de cola con reintentos controlados, backoff y retención limpia
-    await this.analysisQueue.add(
-      'analyze-repo',
-      {
-        jobId: (job as any)._id.toString(),
-        userId,
-        repoUrl,
-      },
-      {
-        attempts: 2,
-        backoff: {
-          type: 'exponential',
-          delay: 3000,
+    // B-8: Opciones de cola con reintentos controlados, backoff, retención 24h y compensación
+    try {
+      await this.analysisQueue.add(
+        'analyze-repo',
+        {
+          jobId: (job as any)._id.toString(),
+          userId,
+          repoUrl,
+          requestId,
         },
-        removeOnComplete: { age: 86400 * 7, count: 1000 },
-        removeOnFail: { age: 86400 * 7, count: 1000 },
-      },
-    );
+        {
+          attempts: 2,
+          backoff: {
+            type: 'exponential',
+            delay: 3000,
+          },
+          removeOnComplete: { age: 86400, count: 1000 },
+          removeOnFail: { age: 86400, count: 1000 },
+        },
+      );
+    } catch (queueError: any) {
+      this.logger.error(
+        `Error al encolar job ${(job as any)._id}: ${queueError?.message ?? queueError}`,
+      );
+      await this.updateStatus((job as any)._id.toString(), JobStatus.ERROR, {
+        errorCode: 'QUEUE_UNAVAILABLE',
+        errorMessage:
+          'No se pudo encolar el análisis temporalmente. Por favor, intenta nuevamente.',
+      });
+      throw new ServiceUnavailableException({
+        errorCode: 'QUEUE_UNAVAILABLE',
+        message:
+          'No se pudo encolar el análisis temporalmente. Por favor, intenta nuevamente.',
+      });
+    }
 
     return job;
   }
