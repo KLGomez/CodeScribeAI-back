@@ -21,6 +21,11 @@ export interface AnalyzeResponse {
   truncated?: boolean;
 }
 
+const REPO_NOT_FOUND_MESSAGE =
+  'Repositorio no encontrado o privado: CodeScribe AI analiza únicamente repositorios públicos de GitHub.';
+const LEGACY_REPO_NOT_FOUND_MESSAGE =
+  'El repositorio solicitado no existe o no tienes permisos para acceder a él.';
+
 @Injectable()
 export class AiGatewayService {
   private readonly logger = new Logger(AiGatewayService.name);
@@ -48,16 +53,20 @@ export class AiGatewayService {
       error?.message?.toLowerCase?.().includes('timeout');
 
     if (detail && typeof detail === 'object') {
+      const errorCode =
+        detail.code ||
+        detail.errorCode ||
+        this.defaultErrorCode(status, isTimeout);
+      const rawMessage = detail.message || error?.message;
+      const shouldNormalize404 =
+        (status === 404 || errorCode === 'REPO_NOT_FOUND') &&
+        (!rawMessage || rawMessage === LEGACY_REPO_NOT_FOUND_MESSAGE);
       return new HttpException(
         {
-          errorCode:
-            detail.code ||
-            detail.errorCode ||
-            this.defaultErrorCode(status, isTimeout),
-          message:
-            detail.message ||
-            error?.message ||
-            'Error en el servicio de análisis',
+          errorCode,
+          message: shouldNormalize404
+            ? REPO_NOT_FOUND_MESSAGE
+            : rawMessage || 'Error en el servicio de análisis',
         },
         status || HttpStatus.SERVICE_UNAVAILABLE,
       );
@@ -67,7 +76,10 @@ export class AiGatewayService {
       return new HttpException(
         {
           errorCode: this.defaultErrorCode(status, isTimeout),
-          message: detail,
+          message:
+            status === 404 && (!detail.trim() || detail === LEGACY_REPO_NOT_FOUND_MESSAGE)
+              ? REPO_NOT_FOUND_MESSAGE
+              : detail,
         },
         status || HttpStatus.SERVICE_UNAVAILABLE,
       );
@@ -76,9 +88,12 @@ export class AiGatewayService {
     return new HttpException(
       {
         errorCode: this.defaultErrorCode(status, isTimeout),
-        message: isTimeout
-          ? 'El tiempo de espera para generar la documentación ha expirado.'
-          : `AI Service unavailable after ${this.MAX_RETRIES} attempts`,
+        message:
+          status === 404
+            ? REPO_NOT_FOUND_MESSAGE
+            : isTimeout
+              ? 'El tiempo de espera para generar la documentación ha expirado.'
+              : `AI Service unavailable after ${this.MAX_RETRIES} attempts`,
       },
       status ||
         (isTimeout
