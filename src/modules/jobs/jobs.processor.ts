@@ -1,6 +1,11 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Job as BullJob, UnrecoverableError } from 'bullmq';
-import { HttpException, Logger } from '@nestjs/common';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Job as BullJob, Queue, UnrecoverableError } from 'bullmq';
+import {
+  HttpException,
+  Logger,
+  OnApplicationBootstrap,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JobsService } from './jobs.service';
 import { JobStatus } from './schemas/job.schema';
@@ -9,6 +14,11 @@ import { DocumentationService } from '../documentation/documentation.service';
 import { UsersService } from '../users/users.service';
 import { decryptToken } from '../../common/utils/crypto.util';
 import { Types } from 'mongoose';
+
+const REPO_NOT_FOUND_MESSAGE =
+  'Repositorio no encontrado o privado: CodeScribe AI analiza únicamente repositorios públicos de GitHub.';
+const LEGACY_REPO_NOT_FOUND_MESSAGE =
+  'El repositorio solicitado no existe o no tienes permisos para acceder a él.';
 
 interface AnalysisJobData {
   jobId: string;
@@ -19,10 +29,11 @@ interface AnalysisJobData {
 
 @Processor('analysis', {
   concurrency: 3,
-  lockDuration: 420000,
-  stalledInterval: 60000,
+  lockDuration: 180000,
+  stalledInterval: 30000,
+  maxStalledCount: 2,
 })
-export class JobsProcessor extends WorkerHost {
+export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap {
   private readonly logger = new Logger(JobsProcessor.name);
 
   constructor(
@@ -31,8 +42,25 @@ export class JobsProcessor extends WorkerHost {
     private documentationService: DocumentationService,
     private usersService: UsersService,
     private configService: ConfigService,
+    @Optional() @InjectQueue('analysis') private readonly analysisQueue?: Queue,
   ) {
     super();
+  }
+
+  async onApplicationBootstrap(): Promise<void> {
+    if (!this.analysisQueue) return;
+    try {
+      const activeJobs = await this.analysisQueue.getActive();
+      if (activeJobs.length > 0) {
+        this.logger.warn(
+          `Worker iniciado con ${activeJobs.length} job(s) activos pendientes de recuperación de lock/stalled en BullMQ`,
+        );
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `No se pudo inspeccionar cola BullMQ en bootstrap: ${err?.message ?? err}`,
+      );
+    }
   }
 
   async process(job: BullJob<AnalysisJobData>): Promise<void> {
@@ -142,8 +170,7 @@ export class JobsProcessor extends WorkerHost {
           'GitHub ha limitado temporalmente las consultas. Por favor, espera unos minutos o inicia sesión con tu cuenta.';
       } else if (httpStatus === 404) {
         errorCode = 'REPO_NOT_FOUND';
-        errorMessage =
-          'El repositorio solicitado no existe o no tienes permisos para acceder a él.';
+        errorMessage = REPO_NOT_FOUND_MESSAGE;
       } else if (httpStatus === 422) {
         errorCode = 'REPO_EMPTY';
         errorMessage =
@@ -154,6 +181,13 @@ export class JobsProcessor extends WorkerHost {
       ) {
         errorCode = 'AI_TIMEOUT';
         errorMessage = 'El tiempo de espera para generar la documentación ha expirado.';
+      }
+
+      if (
+        errorCode === 'REPO_NOT_FOUND' &&
+        errorMessage === LEGACY_REPO_NOT_FOUND_MESSAGE
+      ) {
+        errorMessage = REPO_NOT_FOUND_MESSAGE;
       }
 
       const isClientError =

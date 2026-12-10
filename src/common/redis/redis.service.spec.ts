@@ -61,6 +61,24 @@ describe('RedisService (ACT-03, ACT-15)', () => {
     ).rejects.toThrow(ServiceUnavailableException);
   });
 
+  it('incrByWithExpire en dev debe acumular tokens en fallback y en production fallar closed (S-2.3)', async () => {
+    const devService = new RedisService(mockConfigService as any);
+    (devService as any).useFallback = true;
+
+    const t1 = await devService.incrByWithExpire('ops:daily_tokens:2026-12-01', 25000, 3600);
+    const t2 = await devService.incrByWithExpire('ops:daily_tokens:2026-12-01', 25000, 3600);
+    expect(t1).toBe(25000);
+    expect(t2).toBe(50000);
+
+    nodeEnv = 'production';
+    const prodService = new RedisService(mockConfigService as any);
+    (prodService as any).useFallback = true;
+
+    await expect(
+      prodService.incrByWithExpire('ops:daily_tokens:2026-12-01', 25000, 3600),
+    ).rejects.toThrow(ServiceUnavailableException);
+  });
+
   it('evento ready de ioredis debe restaurar useFallback = false y ping debe devolver true cuando responde PONG', async () => {
     const service = new RedisService(mockConfigService as any);
     const client = (service as any).client;

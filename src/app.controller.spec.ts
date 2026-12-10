@@ -24,6 +24,8 @@ describe('AppController', () => {
       if (key === 'aiService.secret') return 'internal_secret_test_123';
       if (key === 'ops.pauseAnalyses') return false;
       if (key === 'ops.demoEnabled') return false;
+      if (key === 'ops.maxDailyGlobalRequests') return 40;
+      if (key === 'ops.maxDailyGlobalTokens') return 1500000;
       return defaultVal;
     }),
   };
@@ -131,6 +133,8 @@ describe('AppController', () => {
       mockRedisService.get.mockImplementation(async (key: string) => {
         if (key.startsWith('ops:daily_analyses:')) return '7';
         if (key.startsWith('ops:monthly_analyses:')) return '25';
+        if (key.startsWith('ops:daily_requests:')) return '9';
+        if (key.startsWith('ops:daily_tokens:')) return '225000';
         return null;
       });
 
@@ -138,6 +142,10 @@ describe('AppController', () => {
       expect(summary.status).toBe('ok');
       expect(summary.analyses.dailyCount).toBe(7);
       expect(summary.analyses.monthlyCount).toBe(25);
+      expect(summary.analyses.dailyRequests).toBe(9);
+      expect(summary.analyses.dailyTokens).toBe(225000);
+      expect(summary.analyses.maxDailyRequests).toBe(40);
+      expect(summary.analyses.maxDailyTokens).toBe(1500000);
       expect(summary.queue).toEqual({
         waiting: 0,
         active: 1,

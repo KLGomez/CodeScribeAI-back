@@ -188,6 +188,20 @@ export default () => {
       pauseAnalyses: process.env.PAUSE_ANALYSES === 'true',
       demoEnabled: process.env.DEMO_ENABLED === 'true',
       maxDailyGlobalAnalyses: parseInt(process.env.MAX_DAILY_GLOBAL_ANALYSES || '40', 10),
+      maxDailyGlobalRequests: parseInt(
+        process.env.MAX_DAILY_GLOBAL_REQUESTS ||
+          process.env.MAX_DAILY_GLOBAL_ANALYSES ||
+          '40',
+        10,
+      ),
+      maxDailyGlobalTokens: parseInt(
+        process.env.MAX_DAILY_GLOBAL_TOKENS || '1500000',
+        10,
+      ),
+      estimatedTokensPerAnalysis: parseInt(
+        process.env.ESTIMATED_TOKENS_PER_ANALYSIS || '25000',
+        10,
+      ),
       maxDailyUsdCap: parseFloat(process.env.MAX_DAILY_USD_CAP || '2.0'),
       maxMonthlyUsdCap: parseFloat(process.env.MAX_MONTHLY_USD_CAP || '20.0'),
       estimatedCostPerAnalysisUsd: parseFloat(

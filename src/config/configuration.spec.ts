@@ -158,10 +158,34 @@ describe('Configuration & Production Validation (B-3)', () => {
       pauseAnalyses: false,
       demoEnabled: false,
       maxDailyGlobalAnalyses: 40,
+      maxDailyGlobalRequests: 40,
+      maxDailyGlobalTokens: 1500000,
+      estimatedTokensPerAnalysis: 25000,
       maxDailyUsdCap: 2.0,
       maxMonthlyUsdCap: 20.0,
       estimatedCostPerAnalysisUsd: 0.05,
     });
+  });
+
+  it('debe respetar MAX_DAILY_GLOBAL_REQUESTS, MAX_DAILY_GLOBAL_TOKENS y ESTIMATED_TOKENS_PER_ANALYSIS (S-2.3)', () => {
+    process.env.NODE_ENV = 'development';
+    process.env.MAX_DAILY_GLOBAL_REQUESTS = '60';
+    process.env.MAX_DAILY_GLOBAL_TOKENS = '2000000';
+    process.env.ESTIMATED_TOKENS_PER_ANALYSIS = '30000';
+
+    const config = configuration();
+    expect(config.ops.maxDailyGlobalRequests).toBe(60);
+    expect(config.ops.maxDailyGlobalTokens).toBe(2000000);
+    expect(config.ops.estimatedTokensPerAnalysis).toBe(30000);
+  });
+
+  it('debe usar MAX_DAILY_GLOBAL_ANALYSES como fallback de maxDailyGlobalRequests si MAX_DAILY_GLOBAL_REQUESTS no está definida', () => {
+    process.env.NODE_ENV = 'development';
+    delete process.env.MAX_DAILY_GLOBAL_REQUESTS;
+    process.env.MAX_DAILY_GLOBAL_ANALYSES = '25';
+
+    const config = configuration();
+    expect(config.ops.maxDailyGlobalRequests).toBe(25);
   });
 
   it('debe lanzar error explícito en desarrollo si GITHUB_TOKEN_ENCRYPTION_KEY se provee con longitud distinta de 32 bytes', () => {

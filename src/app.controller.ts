@@ -104,9 +104,17 @@ export class AppController {
     const today = now.toISOString().slice(0, 10);
     const month = now.toISOString().slice(0, 7);
 
-    const [dailyRaw, monthlyRaw, redisPaused] = await Promise.all([
+    const [
+      dailyRaw,
+      monthlyRaw,
+      dailyRequestsRaw,
+      dailyTokensRaw,
+      redisPaused,
+    ] = await Promise.all([
       this.redisService.get(`ops:daily_analyses:${today}`),
       this.redisService.get(`ops:monthly_analyses:${month}`),
+      this.redisService.get(`ops:daily_requests:${today}`),
+      this.redisService.get(`ops:daily_tokens:${today}`),
       this.redisService.get('ops:pause_analyses'),
     ]);
 
@@ -135,6 +143,16 @@ export class AppController {
         date: today,
         dailyCount: parseInt(dailyRaw || '0', 10) || 0,
         monthlyCount: parseInt(monthlyRaw || '0', 10) || 0,
+        dailyRequests: parseInt(dailyRequestsRaw || '0', 10) || 0,
+        dailyTokens: parseInt(dailyTokensRaw || '0', 10) || 0,
+        maxDailyRequests: this.configService.get<number>(
+          'ops.maxDailyGlobalRequests',
+          40,
+        ),
+        maxDailyTokens: this.configService.get<number>(
+          'ops.maxDailyGlobalTokens',
+          1500000,
+        ),
         pauseAnalyses:
           this.configService.get<boolean>('ops.pauseAnalyses', false) ||
           redisPaused === '1',

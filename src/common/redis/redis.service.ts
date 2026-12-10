@@ -136,11 +136,19 @@ export class RedisService implements OnModuleDestroy {
   }
 
   async incrWithExpire(key: string, ttlSeconds: number): Promise<number> {
+    return this.incrByWithExpire(key, 1, ttlSeconds);
+  }
+
+  async incrByWithExpire(
+    key: string,
+    amount: number,
+    ttlSeconds: number,
+  ): Promise<number> {
     if ((await this.ensureConnection()) && this.client) {
       try {
         const res = await this.client
           .multi()
-          .incr(key)
+          .incrby(key, amount)
           .expire(key, ttlSeconds)
           .exec();
         const firstErr = res?.[0]?.[0];
@@ -164,7 +172,7 @@ export class RedisService implements OnModuleDestroy {
     const existing = this.memoryFallback.get(key);
     const isValid = existing && (!existing.expiresAt || now <= existing.expiresAt);
     const current = isValid ? parseInt(existing.value || '0', 10) || 0 : 0;
-    const nextVal = current + 1;
+    const nextVal = current + amount;
     this.memoryFallback.set(key, {
       value: nextVal.toString(),
       expiresAt: now + ttlSeconds * 1000,

@@ -106,4 +106,46 @@ describe('JobsProcessor (ACT-04)', () => {
       { errorCode: 'AI_TIMEOUT', errorMessage: 'Timeout' },
     );
   });
+
+  it('debe propagar el mensaje explícito de repositorio privado/inexistente ante 404 sin detalle específico (S-3)', async () => {
+    mockAiGatewayService.analyze.mockRejectedValueOnce({
+      response: { status: 404 },
+      message: 'Request failed with status code 404',
+    });
+
+    await expect(
+      processor.process({
+        data: { jobId: 'job-4', userId: 'user-1', repoUrl: 'https://github.com/a/private' },
+        attemptsMade: 0,
+        opts: { attempts: 2 },
+      } as any),
+    ).rejects.toThrow(UnrecoverableError);
+
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
+      'job-4',
+      JobStatus.ERROR,
+      {
+        errorCode: 'REPO_NOT_FOUND',
+        errorMessage:
+          'Repositorio no encontrado o privado: CodeScribe AI analiza únicamente repositorios públicos de GitHub.',
+      },
+    );
+  });
+
+  it('onApplicationBootstrap debe inspeccionar jobs activos en cola BullMQ tras reinicio (S-2)', async () => {
+    const mockQueue = {
+      getActive: vi.fn().mockResolvedValue([{ id: 'bull-active-1' }]),
+    };
+    const procWithQueue = new JobsProcessor(
+      mockJobsService as any,
+      mockAiGatewayService as any,
+      mockDocumentationService as any,
+      mockUsersService as any,
+      mockConfigService as any,
+      mockQueue as any,
+    );
+
+    await expect(procWithQueue.onApplicationBootstrap()).resolves.toBeUndefined();
+    expect(mockQueue.getActive).toHaveBeenCalledTimes(1);
+  });
 });

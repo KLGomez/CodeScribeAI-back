@@ -33,6 +33,9 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
     get: vi.fn().mockImplementation((key: string, defaultVal?: any) => {
       if (key === 'ops.pauseAnalyses') return pauseAnalyses;
       if (key === 'ops.maxDailyGlobalAnalyses') return 40;
+      if (key === 'ops.maxDailyGlobalRequests') return 40;
+      if (key === 'ops.maxDailyGlobalTokens') return 1500000;
+      if (key === 'ops.estimatedTokensPerAnalysis') return 25000;
       if (key === 'ops.maxDailyUsdCap') return 2.0;
       if (key === 'ops.maxMonthlyUsdCap') return 20.0;
       if (key === 'ops.estimatedCostPerAnalysisUsd') return 0.05;
@@ -45,6 +48,7 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
   const mockRedisService = {
     get: vi.fn().mockResolvedValue(null),
     incrWithExpire: vi.fn().mockResolvedValue(1),
+    incrByWithExpire: vi.fn().mockResolvedValue(25000),
   };
 
   beforeEach(() => {
@@ -52,6 +56,7 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
     pauseAnalyses = false;
     mockRedisService.get.mockResolvedValue(null);
     mockRedisService.incrWithExpire.mockResolvedValue(1);
+    mockRedisService.incrByWithExpire.mockResolvedValue(25000);
     mockUsersService.findById.mockResolvedValue({
       _id: userId,
       plan: 'free',
@@ -171,5 +176,33 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
         removeOnFail: { age: 86400, count: 1000 },
       }),
     );
+  });
+
+  it('debe medir ops:daily_requests y ops:daily_tokens en Redis y rechazar con 429 DAILY_CAP_REACHED e invitación a /demo al superar tokens diarios (S-2.3)', async () => {
+    mockRedisService.incrByWithExpire.mockResolvedValueOnce(1500001);
+
+    let caught: any;
+    try {
+      await service.create(userId, repoUrl);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(mockRedisService.incrWithExpire).toHaveBeenCalledWith(
+      expect.stringMatching(/^ops:daily_requests:\d{4}-\d{2}-\d{2}$/),
+      86400 * 2,
+    );
+    expect(mockRedisService.incrByWithExpire).toHaveBeenCalledWith(
+      expect.stringMatching(/^ops:daily_tokens:\d{4}-\d{2}-\d{2}$/),
+      25000,
+      86400 * 2,
+    );
+    expect(caught).toBeInstanceOf(HttpException);
+    expect(caught.getStatus()).toBe(429);
+    expect(caught.getResponse()).toMatchObject({
+      errorCode: 'DAILY_CAP_REACHED',
+      message: expect.stringContaining('/demo'),
+    });
+    expect(mockJobModel.create).not.toHaveBeenCalled();
   });
 });

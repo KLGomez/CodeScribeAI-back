@@ -131,10 +131,22 @@ export class JobsService implements OnApplicationBootstrap {
       }
     }
 
-    // Tope global diario y mensual operativo (fail-closed en producción vía incrWithExpire)
+    // Tope global diario y mensual operativo (fail-closed en producción vía incrWithExpire / incrByWithExpire)
     const maxDailyGlobalAnalyses = this.configService.get<number>(
       'ops.maxDailyGlobalAnalyses',
       40,
+    );
+    const maxDailyGlobalRequests = this.configService.get<number>(
+      'ops.maxDailyGlobalRequests',
+      maxDailyGlobalAnalyses,
+    );
+    const maxDailyGlobalTokens = this.configService.get<number>(
+      'ops.maxDailyGlobalTokens',
+      1500000,
+    );
+    const estimatedTokensPerAnalysis = this.configService.get<number>(
+      'ops.estimatedTokensPerAnalysis',
+      25000,
     );
     const maxDailyUsdCap = this.configService.get<number>('ops.maxDailyUsdCap', 2.0);
     const maxMonthlyUsdCap = this.configService.get<number>(
@@ -150,6 +162,7 @@ export class JobsService implements OnApplicationBootstrap {
       estimatedCostPerAnalysisUsd > 0 ? estimatedCostPerAnalysisUsd : 0.05;
     const effectiveDailyCap = Math.min(
       maxDailyGlobalAnalyses,
+      maxDailyGlobalRequests,
       Math.floor(maxDailyUsdCap / safeCost),
     );
     const effectiveMonthlyCap = Math.floor(maxMonthlyUsdCap / safeCost);
@@ -157,8 +170,41 @@ export class JobsService implements OnApplicationBootstrap {
     const now = new Date();
     const today = now.toISOString().slice(0, 10);
     const month = now.toISOString().slice(0, 7);
+    const dailyRequestsKey = `ops:daily_requests:${today}`;
+    const dailyTokensKey = `ops:daily_tokens:${today}`;
     const dailyGlobalKey = `ops:daily_analyses:${today}`;
     const monthlyGlobalKey = `ops:monthly_analyses:${month}`;
+
+    const dailyRequests = await this.redisService.incrWithExpire(
+      dailyRequestsKey,
+      86400 * 2,
+    );
+    if (dailyRequests > effectiveDailyCap) {
+      throw new HttpException(
+        {
+          errorCode: 'DAILY_CAP_REACHED',
+          message:
+            'Se ha alcanzado el límite diario de solicitudes (Free Tier). Puedes explorar el demo interactivo en /demo o intentar nuevamente mañana.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const dailyTokens = await this.redisService.incrByWithExpire(
+      dailyTokensKey,
+      estimatedTokensPerAnalysis,
+      86400 * 2,
+    );
+    if (dailyTokens > maxDailyGlobalTokens) {
+      throw new HttpException(
+        {
+          errorCode: 'DAILY_CAP_REACHED',
+          message:
+            'Se ha alcanzado el límite diario de tokens de IA (Free Tier). Puedes explorar el demo interactivo en /demo o intentar nuevamente mañana.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
 
     const dailyCount = await this.redisService.incrWithExpire(
       dailyGlobalKey,
@@ -169,7 +215,7 @@ export class JobsService implements OnApplicationBootstrap {
         {
           errorCode: 'DAILY_CAP_REACHED',
           message:
-            'Se ha alcanzado el límite operativo diario global de análisis. Por favor, intenta nuevamente mañana.',
+            'Se ha alcanzado el límite operativo diario global de análisis. Puedes probar la demostración en /demo o intentar nuevamente mañana.',
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );
@@ -184,7 +230,7 @@ export class JobsService implements OnApplicationBootstrap {
         {
           errorCode: 'DAILY_CAP_REACHED',
           message:
-            'Se ha alcanzado el límite operativo mensual de análisis. Por favor, intenta nuevamente más tarde.',
+            'Se ha alcanzado el límite operativo mensual de análisis. Puedes probar la demostración en /demo o intentar nuevamente más tarde.',
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );
