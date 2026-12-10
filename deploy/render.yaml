@@ -8,10 +8,11 @@
 services:
   - type: web
     name: codescribe-ai-service
+    repo: https://github.com/KLGomez/CodeScribeAI-motor-ai
+    branch: main
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
-    # Si se usa desde el repo CodeScribeAI-motor-ai directamente
     healthCheckPath: /ready
     envVars:
       - key: ENVIRONMENT
@@ -22,6 +23,8 @@ services:
         value: gemini-3.8-flash
       - key: GEMINI_FALLBACK_MODELS
         value: gemini-3.6-flash,gemini-3.5-flash-lite
+      - key: GEMINI_THINKING_LEVEL
+        value: "low"
       - key: GEMINI_MAX_OUTPUT_TOKENS
         value: "8192"
       - key: ANALYSIS_TIMEOUT_SECONDS
@@ -80,6 +83,10 @@ services:
         value: "false"
       - key: MAX_DAILY_GLOBAL_ANALYSES
         value: "40"
+      - key: MAX_DAILY_GLOBAL_REQUESTS
+        value: "40"
+      - key: MAX_DAILY_GLOBAL_TOKENS
+        value: "1500000"
       - key: MAX_DAILY_USD_CAP
         value: "2.0"
       - key: MAX_MONTHLY_USD_CAP
