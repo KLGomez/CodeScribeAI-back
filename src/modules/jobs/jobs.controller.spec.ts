@@ -107,5 +107,18 @@ describe('JobsController', () => {
         ForbiddenException,
       );
     });
+
+    it('should set X-Accel-Buffering: no and Cache-Control: no-cache headers for SSE stream (CS-053)', async () => {
+      mockJobsService.findById.mockResolvedValue(mockJob);
+      const mockRes = {
+        setHeader: vi.fn(),
+      } as any;
+
+      const observable = await controller.stream(validJobId, mockUser, mockRes);
+
+      expect(observable).toBeDefined();
+      expect(mockRes.setHeader).toHaveBeenCalledWith('X-Accel-Buffering', 'no');
+      expect(mockRes.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-cache');
+    });
   });
 });
