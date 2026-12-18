@@ -12,6 +12,17 @@ describe('Configuration & Production Validation (B-3)', () => {
     process.env = originalEnv;
   });
 
+  it('activa Redis TLS y conserva el usuario del proveedor', () => {
+    process.env.REDIS_TLS = 'true';
+    process.env.REDIS_USERNAME = 'staging';
+    expect(configuration().redis).toMatchObject({ tls: true, username: 'staging' });
+  });
+
+  it('mantiene la conexión local sin TLS cuando se omite la variable', () => {
+    delete process.env.REDIS_TLS;
+    expect(configuration().redis.tls).toBe(false);
+  });
+
   const validProductionEnv: Record<string, string> = {
     NODE_ENV: 'production',
     JWT_SECRET: 'a_very_secure_jwt_secret_key_that_has_more_than_32_characters_ok',

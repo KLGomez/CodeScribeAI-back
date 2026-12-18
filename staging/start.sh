@@ -1,20 +1,21 @@
 #!/bin/bash
-# Staging efímero. Las claves y los datos se descartan al recrear el servicio.
 set -eu
 export FRONTEND_URL="${RENDER_EXTERNAL_URL:?}"
 export GITHUB_CALLBACK_URL="$FRONTEND_URL/api/auth/github/callback"
-export GITHUB_CLIENT_ID=offline GITHUB_CLIENT_SECRET=offline
-export MONGODB_URI=mongodb://127.0.0.1:27017/codescribe REDIS_HOST=127.0.0.1
-export PORT=3001
-random_hex() { node -p "require('crypto').randomBytes($1).toString('hex')"; }
-JWT_SECRET=$(random_hex 32)
-GITHUB_TOKEN_ENCRYPTION_KEY=$(random_hex 16)
-REDIS_PASSWORD=$(random_hex 32)
-export JWT_SECRET GITHUB_TOKEN_ENCRYPTION_KEY REDIS_PASSWORD
-install -d -o node -g node /tmp/staging-db
-cd /tmp/staging-db
-setpriv --reuid=node --regid=node --init-groups mongod --bind_ip 127.0.0.1 --dbpath . --wiredTigerCacheSizeGB 0.25 --quiet &
-setpriv --reuid=node --regid=node --init-groups redis-server --bind 127.0.0.1 --requirepass "$REDIS_PASSWORD" --save "" &
+export PORT=3001 REDIS_TLS=true
+export DEMO_ENABLED=false
+: "${GITHUB_CLIENT_ID:?}" "${GITHUB_CLIENT_SECRET:?}" "${JWT_SECRET:?}" "${GITHUB_TOKEN_ENCRYPTION_KEY:?}"
+: "${REDIS_HOST:?}" "${REDIS_PORT:?}" "${REDIS_PASSWORD:?}" "${MONGODB_URI:?}" "${AI_SERVICE_SECRET:?}" "${AI_SERVICE_URL:?}"
+node -e '
+  try {
+    const uri = new URL(process.env.MONGODB_URI);
+    if (uri.protocol !== "mongodb+srv:" || uri.pathname !== "/codescribe_staging") throw Error();
+  } catch {
+    console.error("Se requiere la base Atlas codescribe_staging");
+    process.exit(1);
+  }
+'
+[[ "$AI_SERVICE_URL" == https://* ]] || exit 1
 cd /app
 setpriv --reuid=node --regid=node --init-groups node dist/main &
 nginx -g 'daemon off;' &

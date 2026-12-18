@@ -19,6 +19,8 @@ export class RedisService implements OnModuleDestroy {
       this.client = new Redis({
         host,
         port,
+        username: this.configService.get<string>('redis.username'),
+        tls: this.configService.get<boolean>('redis.tls') ? { servername: host } : undefined,
         password: password || undefined,
         lazyConnect: true,
         maxRetriesPerRequest: 1,

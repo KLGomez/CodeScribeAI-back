@@ -166,6 +166,8 @@ export default () => {
         'http://localhost:5173/auth/notion/callback',
     },
     redis: {
+      username: process.env.REDIS_USERNAME || undefined,
+      tls: process.env.REDIS_TLS === 'true',
       host: process.env.REDIS_HOST || 'localhost',
       port: parseInt(process.env.REDIS_PORT, 10) || 6379,
       password: process.env.REDIS_PASSWORD || undefined,

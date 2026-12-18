@@ -33,6 +33,8 @@ import { RedisModule } from './common/redis/redis.module';
       inject: [ConfigService],
       useFactory: (cfg: ConfigService) => ({
         connection: {
+          username: cfg.get<string>('redis.username'),
+          tls: cfg.get<boolean>('redis.tls') ? { servername: cfg.get<string>('redis.host') } : undefined,
           host: cfg.get<string>('redis.host'),
           port: cfg.get<number>('redis.port'),
           password: cfg.get<string>('redis.password') || undefined,
