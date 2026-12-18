@@ -1,0 +1,207 @@
+services:
+  mongo:
+    image: mongo:7.0
+    container_name: ${CONTAINER_PREFIX:-codescribe}-mongo
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    ports:
+      - '127.0.0.1:27017:27017'
+    networks:
+      - codescribe-internal
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    healthcheck:
+      test: ['CMD', 'mongosh', '--eval', 'db.adminCommand("ping")']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: ${CONTAINER_PREFIX:-codescribe}-redis
+    restart: unless-stopped
+    command:
+      [
+        'redis-server',
+        '--requirepass',
+        '${REDIS_PASSWORD:?REDIS_PASSWORD requerida}',
+        '--appendonly',
+        'yes',
+        '--maxmemory',
+        '256mb',
+        '--maxmemory-policy',
+        'noeviction',
+      ]
+    volumes:
+      - redis_data:/data
+    ports:
+      - '127.0.0.1:6379:6379'
+    networks:
+      - codescribe-internal
+    mem_limit: 300m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    healthcheck:
+      test: ['CMD', 'redis-cli', '-a', '${REDIS_PASSWORD:?REDIS_PASSWORD requerida}', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ai-service:
+    build:
+      context: ${MOTOR_CONTEXT:-../CodeScribeAI-motor-ai}
+      dockerfile: Dockerfile
+    image: codescribe-ai-service:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_PREFIX:-codescribe}-ai-service
+    restart: unless-stopped
+    expose:
+      - '8000'
+    environment:
+      - PORT=8000
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:?GEMINI_API_KEY requerida}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.8-flash}
+      - GEMINI_FALLBACK_MODELS=${GEMINI_FALLBACK_MODELS:-gemini-3.6-flash,gemini-3.5-flash-lite}
+      - GEMINI_MAX_OUTPUT_TOKENS=${GEMINI_MAX_OUTPUT_TOKENS:-8192}
+      - ANALYSIS_TIMEOUT_SECONDS=${ANALYSIS_TIMEOUT_SECONDS:-300}
+      - PAUSE_ANALYSES=${PAUSE_ANALYSES:-false}
+      - AI_SERVICE_SECRET=${AI_SERVICE_SECRET:?AI_SERVICE_SECRET requerida}
+      - GITHUB_FALLBACK_TOKEN=${GITHUB_FALLBACK_TOKEN:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://backend:3001,http://localhost:3001}
+      - MAX_CONCURRENT_ANALYSES=${MAX_CONCURRENT_ANALYSES:-3}
+      - MAX_FILES_PER_REPO=${MAX_FILES_PER_REPO:-40}
+      - MAX_CHARS_PER_FILE=${MAX_CHARS_PER_FILE:-6000}
+      - MAX_BUNDLE_CHARS=${MAX_BUNDLE_CHARS:-80000}
+    networks:
+      - codescribe-internal
+    mem_limit: 1024m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health")']
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  backend:
+    build:
+      context: ${BACK_CONTEXT:-../CodeScribeAI-back}
+      dockerfile: Dockerfile
+    image: codescribe-backend:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_PREFIX:-codescribe}-backend
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${BACKEND_PORT:-3001}:3001'
+    environment:
+      - PORT=3001
+      - NODE_ENV=${NODE_ENV:-production}
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost}
+      - MONGODB_URI=${MONGODB_URI:-mongodb://mongo:27017/codescribe}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD requerida}
+      - AI_SERVICE_URL=http://ai-service:8000
+      - AI_SERVICE_SECRET=${AI_SERVICE_SECRET:?AI_SERVICE_SECRET requerida}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET requerida}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-7d}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:?GITHUB_CLIENT_ID requerida}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET requerida}
+      - GITHUB_CALLBACK_URL=${GITHUB_CALLBACK_URL:-http://localhost:3001/api/auth/github/callback}
+      - GITHUB_TOKEN_ENCRYPTION_KEY=${GITHUB_TOKEN_ENCRYPTION_KEY:?GITHUB_TOKEN_ENCRYPTION_KEY requerida}
+      - GITHUB_FALLBACK_TOKEN=${GITHUB_FALLBACK_TOKEN:-}
+      - NOTION_ENABLED=${NOTION_ENABLED:-false}
+      - NOTION_CLIENT_ID=${NOTION_CLIENT_ID:-}
+      - NOTION_CLIENT_SECRET=${NOTION_CLIENT_SECRET:-}
+      - NOTION_REDIRECT_URI=${NOTION_REDIRECT_URI:-}
+      - THROTTLE_TTL=${THROTTLE_TTL:-60}
+      - THROTTLE_LIMIT=${THROTTLE_LIMIT:-60}
+      - PAUSE_ANALYSES=${PAUSE_ANALYSES:-false}
+      - DEMO_ENABLED=${DEMO_ENABLED:-false}
+      - MAX_DAILY_GLOBAL_ANALYSES=${MAX_DAILY_GLOBAL_ANALYSES:-40}
+      - MAX_DAILY_GLOBAL_REQUESTS=${MAX_DAILY_GLOBAL_REQUESTS:-${MAX_DAILY_GLOBAL_ANALYSES:-40}}
+      - MAX_DAILY_GLOBAL_TOKENS=${MAX_DAILY_GLOBAL_TOKENS:-1500000}
+      - ESTIMATED_TOKENS_PER_ANALYSIS=${ESTIMATED_TOKENS_PER_ANALYSIS:-25000}
+      - DEMO_ANALYSIS_LIMIT=${DEMO_ANALYSIS_LIMIT:-2}
+      - DEMO_DAILY_ANALYSIS_LIMIT=${DEMO_DAILY_ANALYSIS_LIMIT:-50}
+      - MAX_DAILY_USD_CAP=${MAX_DAILY_USD_CAP:-2.0}
+      - MAX_MONTHLY_USD_CAP=${MAX_MONTHLY_USD_CAP:-20.0}
+      - ESTIMATED_COST_PER_ANALYSIS_USD=${ESTIMATED_COST_PER_ANALYSIS_USD:-0.05}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    networks:
+      - codescribe-internal
+      - codescribe-public
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    healthcheck:
+      test: ['CMD', 'node', '-e', 'fetch("http://127.0.0.1:3001/api/ready").then(r => r.ok ? process.exit(0) : process.exit(1)).catch(() => process.exit(1))']
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    build:
+      context: ${FRONT_CONTEXT:-../CodeScribeAI-front}
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:3001/api}
+        VITE_GITHUB_OAUTH_URL: ${VITE_GITHUB_OAUTH_URL:-http://localhost:3001/api/auth/github}
+        VITE_NOTION_ENABLED: ${NOTION_ENABLED:-false}
+        VITE_APP_URL: ${VITE_APP_URL:-}
+        REQUIRE_PROD_URLS: ${REQUIRE_PROD_URLS:-false}
+    image: codescribe-frontend:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_PREFIX:-codescribe}-frontend
+    restart: unless-stopped
+    ports:
+      - '${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8080}:8080'
+    environment:
+      - API_ORIGIN=${API_ORIGIN:-http://localhost:3001}
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - codescribe-public
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/']
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+networks:
+  codescribe-internal:
+    driver: bridge
+  codescribe-public:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  redis_data:

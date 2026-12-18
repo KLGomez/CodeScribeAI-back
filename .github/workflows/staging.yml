@@ -1,0 +1,33 @@
+name: Staging temporal
+on:
+  push:
+    branches: [staging/fases-1-4]
+permissions:
+  contents: read
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: backend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: KLGomez/CodeScribeAI-front
+          ref: a673be680b1aac6771a8635d5a1b29032c2374e4
+          path: frontend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: KLGomez/CodeScribeAI-motor-ai
+          ref: c69e7da9d911a821d4b96ff73599764aab1a2402
+          path: motor
+          persist-credentials: false
+      - name: Levantar los cinco servicios, probar y retirar el entorno
+        env:
+          FRONT_CONTEXT: ../../frontend
+          MOTOR_CONTEXT: ../../motor
+          BACK_CONTEXT: ..
+        run: python3 -u backend/staging/scripts/staging.py
