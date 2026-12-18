@@ -1,13 +1,8 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job as BullJob, Queue, UnrecoverableError } from 'bullmq';
-import {
-  HttpException,
-  Logger,
-  OnApplicationBootstrap,
-  Optional,
-} from '@nestjs/common';
+import { HttpException, Logger, OnApplicationBootstrap, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { JobsService } from './jobs.service';
+import { JobsService, JOB_BUDGET_MS, BUSY_DELAY_MS } from './jobs.service';
 import { JobStatus } from './schemas/job.schema';
 import { AiGatewayService } from '../ai-gateway/ai-gateway.service';
 import { DocumentationService } from '../documentation/documentation.service';
@@ -25,6 +20,7 @@ interface AnalysisJobData {
   userId: string;
   repoUrl: string;
   requestId?: string;
+  deadline?: number;
 }
 
 @Processor('analysis', {
@@ -57,23 +53,28 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         );
       }
     } catch (err: any) {
-      this.logger.warn(
-        `No se pudo inspeccionar cola BullMQ en bootstrap: ${err?.message ?? err}`,
-      );
+      this.logger.warn(`No se pudo inspeccionar cola BullMQ en bootstrap: ${err?.message ?? err}`);
     }
   }
 
   async process(job: BullJob<AnalysisJobData>): Promise<void> {
     const { jobId, userId, repoUrl, requestId } = job.data;
     const startTime = Date.now();
+    const deadline = job.data.deadline ?? (job.timestamp ?? startTime) + JOB_BUDGET_MS;
 
     this.logger.log(`Iniciando procesamiento de job ${jobId} para ${repoUrl}`);
 
     // Etapa 1: Conectando y validando credenciales
-    await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
+    const started = await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
       progress: 15,
       stage: 'conectando',
     });
+    if (!started) return;
+    const saved = await this.documentationService.findByJob(jobId, userId);
+    if (saved) {
+      await this.jobsService.complete(jobId, saved);
+      return;
+    }
 
     try {
       const user = await this.usersService.findByIdWithToken(userId);
@@ -90,7 +91,19 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         stage: 'leyendo_repositorio',
       });
 
+      const remainingMs = deadline - Date.now() - 1000;
+      if (remainingMs <= 0) {
+        throw new HttpException(
+          { errorCode: 'AI_TIMEOUT', message: 'Se agotó el plazo del análisis.' },
+          504,
+        );
+      }
+      if (!(await this.jobsService.claimDispatch(jobId))) {
+        // Otro worker ya tomó este trabajo. Solo él puede cerrarlo.
+        return;
+      }
       const result = await this.aiGatewayService.analyze({
+        remainingMs,
         repoUrl,
         githubToken,
         userId,
@@ -98,6 +111,13 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         requestId: requestId || jobId,
       });
 
+      if (result.calls) {
+        result.tokensUsed = await this.jobsService.recordUsage(
+          jobId,
+          result.calls,
+          result.commitSha,
+        );
+      }
       // Etapa 3: Generando documentación con Gemini
       await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
         progress: 85,
@@ -123,19 +143,9 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         expiresAt: user.expiresAt, // Limpieza automática TTL si es usuario demo
       });
 
-      await this.usersService.incrementAnalysisCount(userId);
+      await this.jobsService.complete(jobId, doc, Date.now() - startTime);
 
-      await this.jobsService.updateStatus(jobId, JobStatus.DONE, {
-        documentationId: (doc as any)._id.toString(),
-        tokensUsed: result.tokensUsed,
-        durationMs: Date.now() - startTime,
-        progress: 100,
-        stage: 'completado',
-      });
-
-      this.logger.log(
-        `Job ${jobId} completado exitosamente en ${Date.now() - startTime}ms`,
-      );
+      this.logger.log(`Job ${jobId} completado exitosamente en ${Date.now() - startTime}ms`);
     } catch (error: any) {
       this.logger.error(`Error en procesamiento de job ${jobId}: ${error.message}`);
 
@@ -148,13 +158,13 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
           ? error.getStatus()
           : (error?.status ?? error?.response?.status);
 
-      const httpResponse =
-        error instanceof HttpException ? error.getResponse() : undefined;
+      const httpResponse = error instanceof HttpException ? error.getResponse() : undefined;
 
       // Mapear respuestas tipificadas de AiGatewayService o del motor de IA
       const detail = error?.response?.data?.detail;
       if (httpResponse && typeof httpResponse === 'object') {
         const respObj = httpResponse as Record<string, any>;
+        if (Array.isArray(respObj.calls)) await this.jobsService.recordUsage(jobId, respObj.calls);
         errorCode = respObj.errorCode || respObj.code || errorCode;
         errorMessage = respObj.message || errorMessage;
       } else if (typeof httpResponse === 'string') {
@@ -183,30 +193,32 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         errorMessage = 'El tiempo de espera para generar la documentación ha expirado.';
       }
 
-      if (
-        errorCode === 'REPO_NOT_FOUND' &&
-        errorMessage === LEGACY_REPO_NOT_FOUND_MESSAGE
-      ) {
+      if (errorCode === 'REPO_NOT_FOUND' && errorMessage === LEGACY_REPO_NOT_FOUND_MESSAGE) {
         errorMessage = REPO_NOT_FOUND_MESSAGE;
       }
 
-      const isClientError =
-        typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500;
-      const isUnrecoverable =
-        error instanceof UnrecoverableError ||
-        isClientError ||
-        errorCode === 'SERVICE_PAUSED';
       const maxAttempts = job.opts?.attempts ?? 1;
       const isLastAttempt = job.attemptsMade + 1 >= maxAttempts;
+      const busy = errorCode === 'AI_BUSY';
+      if (busy) {
+        await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, { dispatched: false });
+      }
+      // Solo AI_BUSY garantiza que el motor no inició el análisis.
+      const isUnrecoverable = !busy || Date.now() + BUSY_DELAY_MS + 1000 >= deadline;
 
       if (isUnrecoverable || isLastAttempt) {
+        const persisted = await this.documentationService.findByJob(jobId, userId);
+        if (persisted) {
+          await this.jobsService.complete(jobId, persisted);
+          return;
+        }
         await this.jobsService.updateStatus(jobId, JobStatus.ERROR, {
           errorCode,
           errorMessage,
         });
       }
 
-      if (isUnrecoverable && !(error instanceof UnrecoverableError)) {
+      if (isUnrecoverable && !isLastAttempt && !(error instanceof UnrecoverableError)) {
         throw new UnrecoverableError(errorMessage);
       }
 

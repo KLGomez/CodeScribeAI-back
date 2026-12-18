@@ -51,6 +51,9 @@ export class User {
   @Prop({ default: 0 })
   analysisCount: number;
 
+  @Prop({ type: [String], default: undefined, select: false })
+  analysisJobs?: string[];
+
   @Prop({ default: false })
   isDemo: boolean;
 

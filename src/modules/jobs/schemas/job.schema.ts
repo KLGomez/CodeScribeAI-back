@@ -1,4 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import type { ModelCall } from '../../ai-gateway/ai-gateway.service';
 import { Document, Types } from 'mongoose';
 
 export type JobDocument = Job & Document;
@@ -8,6 +9,7 @@ export enum JobStatus {
   PROCESSING = 'processing',
   DONE = 'done',
   ERROR = 'error',
+  CANCELLED = 'cancelled',
 }
 
 @Schema({ timestamps: true })
@@ -17,6 +19,12 @@ export class Job {
 
   @Prop({ required: true })
   repoUrl: string;
+
+  @Prop()
+  activeRepo?: string;
+
+  @Prop()
+  admitted?: boolean;
 
   @Prop({
     type: String,
@@ -45,6 +53,30 @@ export class Job {
   tokensUsed?: number;
 
   @Prop()
+  repoKey?: string;
+
+  @Prop()
+  commitSha?: string;
+
+  @Prop()
+  deadlineAt?: Date;
+
+  @Prop()
+  dispatched?: boolean;
+
+  @Prop({ type: [Object], default: undefined })
+  calls?: ModelCall[];
+
+  @Prop()
+  usagePending?: boolean;
+
+  @Prop()
+  cancellationPending?: boolean;
+
+  @Prop()
+  partialUsage?: boolean;
+
+  @Prop()
   durationMs?: number;
 
   /** TTL index for automatic ephemeral demo job cleanup */
@@ -53,6 +85,20 @@ export class Job {
 }
 
 export const JobSchema = SchemaFactory.createForClass(Job);
+JobSchema.index(
+  { cancellationPending: 1 },
+  { partialFilterExpression: { cancellationPending: true } },
+);
+JobSchema.index({ userId: 1, repoKey: 1, commitSha: 1 });
+JobSchema.index({ usagePending: 1 }, { partialFilterExpression: { usagePending: true } });
 
 // B-11: Indice compuesto para busqueda eficiente de jobs por usuario y orden cronologico
 JobSchema.index({ userId: 1, createdAt: -1 });
+JobSchema.index(
+  { userId: 1, activeRepo: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { activeRepo: { $type: 'string' } },
+  },
+);
+JobSchema.index({ status: 1, updatedAt: 1 });

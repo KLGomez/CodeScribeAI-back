@@ -8,17 +8,20 @@ describe('JobsProcessor (ACT-04)', () => {
   let processor: JobsProcessor;
 
   const mockJobsService = {
-    updateStatus: vi.fn().mockResolvedValue(undefined),
+    updateStatus: vi.fn().mockResolvedValue(true),
+    complete: vi.fn(),
+    claimDispatch: vi.fn().mockResolvedValue(true),
+    recordUsage: vi.fn(),
   };
   const mockAiGatewayService = {
     analyze: vi.fn(),
   };
   const mockDocumentationService = {
     create: vi.fn(),
+    findByJob: vi.fn().mockResolvedValue(null),
   };
   const mockUsersService = {
     findByIdWithToken: vi.fn(),
-    incrementAnalysisCount: vi.fn(),
   };
   const mockConfigService = {
     get: vi.fn().mockReturnValue('dev_encryption_key_32_bytes_ok!!'),
@@ -41,10 +44,7 @@ describe('JobsProcessor (ACT-04)', () => {
 
   it('debe marcar JobStatus.ERROR inmediatamente y lanzar UnrecoverableError ante errores 4xx', async () => {
     mockAiGatewayService.analyze.mockRejectedValueOnce(
-      new HttpException(
-        { errorCode: 'REPO_NOT_FOUND', message: 'No encontrado' },
-        404,
-      ),
+      new HttpException({ errorCode: 'REPO_NOT_FOUND', message: 'No encontrado' }, 404),
     );
 
     await expect(
@@ -55,19 +55,15 @@ describe('JobsProcessor (ACT-04)', () => {
       } as any),
     ).rejects.toThrow(UnrecoverableError);
 
-    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
-      'job-1',
-      JobStatus.ERROR,
-      { errorCode: 'REPO_NOT_FOUND', errorMessage: 'No encontrado' },
-    );
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith('job-1', JobStatus.ERROR, {
+      errorCode: 'REPO_NOT_FOUND',
+      errorMessage: 'No encontrado',
+    });
   });
 
   it('no debe marcar JobStatus.ERROR en intento intermedio de error 5xx reintentable', async () => {
     mockAiGatewayService.analyze.mockRejectedValueOnce(
-      new HttpException(
-        { errorCode: 'AI_UNAVAILABLE', message: 'Temporalmente no disponible' },
-        503,
-      ),
+      new HttpException({ errorCode: 'AI_BUSY', message: 'Temporalmente no disponible' }, 503),
     );
 
     await expect(
@@ -86,10 +82,7 @@ describe('JobsProcessor (ACT-04)', () => {
 
   it('debe marcar JobStatus.ERROR en el último intento de error 5xx', async () => {
     mockAiGatewayService.analyze.mockRejectedValueOnce(
-      new HttpException(
-        { errorCode: 'AI_TIMEOUT', message: 'Timeout' },
-        504,
-      ),
+      new HttpException({ errorCode: 'AI_TIMEOUT', message: 'Timeout' }, 504),
     );
 
     await expect(
@@ -100,11 +93,10 @@ describe('JobsProcessor (ACT-04)', () => {
       } as any),
     ).rejects.toThrow(HttpException);
 
-    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
-      'job-3',
-      JobStatus.ERROR,
-      { errorCode: 'AI_TIMEOUT', errorMessage: 'Timeout' },
-    );
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith('job-3', JobStatus.ERROR, {
+      errorCode: 'AI_TIMEOUT',
+      errorMessage: 'Timeout',
+    });
   });
 
   it('debe propagar el mensaje explícito de repositorio privado/inexistente ante 404 sin detalle específico (S-3)', async () => {
@@ -121,15 +113,11 @@ describe('JobsProcessor (ACT-04)', () => {
       } as any),
     ).rejects.toThrow(UnrecoverableError);
 
-    expect(mockJobsService.updateStatus).toHaveBeenCalledWith(
-      'job-4',
-      JobStatus.ERROR,
-      {
-        errorCode: 'REPO_NOT_FOUND',
-        errorMessage:
-          'Repositorio no encontrado o privado: CodeScribe AI analiza únicamente repositorios públicos de GitHub.',
-      },
-    );
+    expect(mockJobsService.updateStatus).toHaveBeenCalledWith('job-4', JobStatus.ERROR, {
+      errorCode: 'REPO_NOT_FOUND',
+      errorMessage:
+        'Repositorio no encontrado o privado: CodeScribe AI analiza únicamente repositorios públicos de GitHub.',
+    });
   });
 
   it('onApplicationBootstrap debe inspeccionar jobs activos en cola BullMQ tras reinicio (S-2)', async () => {

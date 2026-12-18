@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { HttpException } from '@nestjs/common';
-import { of, throwError } from 'rxjs';
+import { throwError } from 'rxjs';
 import { AiGatewayService } from './ai-gateway.service';
 
 describe('AiGatewayService (ACT-04)', () => {
@@ -18,10 +18,7 @@ describe('AiGatewayService (ACT-04)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    service = new AiGatewayService(
-      mockHttpService as any,
-      mockConfigService as any,
-    );
+    service = new AiGatewayService(mockHttpService as any, mockConfigService as any);
   });
 
   it('no debe reintentar respuestas 4xx y debe preservar status, errorCode y message', async () => {
@@ -76,39 +73,23 @@ describe('AiGatewayService (ACT-04)', () => {
     );
   });
 
-  it('debe reintentar errores 5xx transitorios hasta un máximo de 2 intentos', async () => {
-    vi.useFakeTimers();
-    mockHttpService.post
-      .mockReturnValueOnce(
-        throwError(() => ({
-          response: { status: 502, data: {} },
-          message: 'Bad Gateway',
-        })),
-      )
-      .mockReturnValueOnce(
-        of({
-          data: {
-            markdown: '# Docs',
-            tokensUsed: 100,
-            durationMs: 500,
-            sections: ['Resumen'],
-          },
-        }),
-      );
-
-    const promise = service.analyze({
-      repoUrl: 'https://github.com/org/repo',
-      githubToken: '',
-      userId: 'u1',
-      jobId: 'j2',
-    });
-
-    await vi.advanceTimersByTimeAsync(2500);
-    const res = await promise;
-
-    expect(res.markdown).toBe('# Docs');
-    expect(mockHttpService.post).toHaveBeenCalledTimes(2);
-    vi.useRealTimers();
+  it('no repite solicitudes ambiguas tras un 502 y respeta el plazo restante', async () => {
+    mockHttpService.post.mockReturnValueOnce(throwError(() => ({ response: { status: 502 } })));
+    await expect(
+      service.analyze({
+        repoUrl: 'https://github.com/org/repo',
+        githubToken: '',
+        userId: 'u1',
+        jobId: 'j2',
+        remainingMs: 3500,
+      }),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(mockHttpService.post).toHaveBeenCalledTimes(1);
+    expect(mockHttpService.post).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ remainingMs: 3500 }),
+      expect.objectContaining({ timeout: 4500 }),
+    );
   });
 
   it('debe propagar el mensaje explícito de repositorio privado/inexistente ante 404 REPO_NOT_FOUND sin mensaje personalizado (S-3)', async () => {

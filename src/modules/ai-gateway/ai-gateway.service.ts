@@ -9,9 +9,20 @@ export interface AnalyzeRequest {
   userId: string;
   jobId: string;
   requestId?: string;
+  remainingMs?: number;
+}
+
+export interface ModelCall {
+  model: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  completed: boolean;
 }
 
 export interface AnalyzeResponse {
+  calls?: ModelCall[];
+  commitSha?: string;
   markdown: string;
   tokensUsed: number;
   durationMs: number;
@@ -29,7 +40,6 @@ const LEGACY_REPO_NOT_FOUND_MESSAGE =
 @Injectable()
 export class AiGatewayService {
   private readonly logger = new Logger(AiGatewayService.name);
-  private readonly MAX_RETRIES = 2;
 
   constructor(
     private httpService: HttpService,
@@ -49,14 +59,10 @@ export class AiGatewayService {
     const status: number | undefined = error?.response?.status;
     const detail = error?.response?.data?.detail;
     const isTimeout =
-      error?.code === 'ECONNABORTED' ||
-      error?.message?.toLowerCase?.().includes('timeout');
+      error?.code === 'ECONNABORTED' || error?.message?.toLowerCase?.().includes('timeout');
 
     if (detail && typeof detail === 'object') {
-      const errorCode =
-        detail.code ||
-        detail.errorCode ||
-        this.defaultErrorCode(status, isTimeout);
+      const errorCode = detail.code || detail.errorCode || this.defaultErrorCode(status, isTimeout);
       const rawMessage = detail.message || error?.message;
       const shouldNormalize404 =
         (status === 404 || errorCode === 'REPO_NOT_FOUND') &&
@@ -64,6 +70,7 @@ export class AiGatewayService {
       return new HttpException(
         {
           errorCode,
+          ...(Array.isArray(detail.calls) ? { calls: detail.calls } : {}),
           message: shouldNormalize404
             ? REPO_NOT_FOUND_MESSAGE
             : rawMessage || 'Error en el servicio de análisis',
@@ -93,12 +100,9 @@ export class AiGatewayService {
             ? REPO_NOT_FOUND_MESSAGE
             : isTimeout
               ? 'El tiempo de espera para generar la documentación ha expirado.'
-              : `AI Service unavailable after ${this.MAX_RETRIES} attempts`,
+              : 'El motor de análisis no está disponible.',
       },
-      status ||
-        (isTimeout
-          ? HttpStatus.GATEWAY_TIMEOUT
-          : HttpStatus.SERVICE_UNAVAILABLE),
+      status || (isTimeout ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.SERVICE_UNAVAILABLE),
     );
   }
 
@@ -114,44 +118,35 @@ export class AiGatewayService {
       headers['X-Request-Id'] = requestId;
     }
 
-    for (let attempt = 1; attempt <= this.MAX_RETRIES; attempt++) {
-      try {
-        this.logger.log(
-          `[attempt ${attempt}] Calling AI Service for job ${request.jobId}`,
-        );
-        const { data } = await firstValueFrom(
-          this.httpService.post<AnalyzeResponse>(`${url}/analyze`, payload, {
-            headers,
-            timeout: 360_000, // 6 min — generous for large repos
-          }),
-        );
-        return data;
-      } catch (error: any) {
-        const status: number | undefined = error?.response?.status;
-        const detailCode: string | undefined = error?.response?.data?.detail?.code;
-        const isClientError =
-          typeof status === 'number' && status >= 400 && status < 500;
-        const isExplicitPaused = detailCode === 'SERVICE_PAUSED';
-
-        this.logger.warn(
-          `Attempt ${attempt} failed (${status ?? error?.code ?? 'network'}): ${error?.message ?? 'unknown'}`,
-        );
-
-        if (isClientError || isExplicitPaused || attempt === this.MAX_RETRIES) {
-          throw this.buildHttpException(error);
-        }
-
-        // Exponential backoff: 2s
-        await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
-      }
+    try {
+      const { data } = await firstValueFrom(
+        this.httpService.post<AnalyzeResponse>(`${url}/analyze`, payload, {
+          headers,
+          timeout: request.remainingMs ? request.remainingMs + 1000 : 360_000,
+        }),
+      );
+      return data;
+    } catch (error) {
+      throw this.buildHttpException(error);
     }
+  }
 
-    throw new HttpException(
-      {
-        errorCode: 'AI_UNAVAILABLE',
-        message: `AI Service unavailable after ${this.MAX_RETRIES} attempts`,
-      },
-      HttpStatus.SERVICE_UNAVAILABLE,
-    );
+  async publicRevision(repoUrl: string): Promise<string | null> {
+    try {
+      const { data } = await firstValueFrom(
+        this.httpService.post<{ commitSha?: string }>(
+          `${this.configService.get<string>('aiService.url')}/revision`,
+          { repoUrl },
+          {
+            headers: { 'X-Internal-Secret': this.configService.get<string>('aiService.secret') },
+            timeout: 6000,
+          },
+        ),
+      );
+      return data.commitSha && /^[a-f0-9]{40}$/.test(data.commitSha) ? data.commitSha : null;
+    } catch {
+      this.logger.warn('No se pudo confirmar la revisión pública. Se omite la reutilización.');
+      return null;
+    }
   }
 }

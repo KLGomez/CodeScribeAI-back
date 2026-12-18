@@ -1,12 +1,13 @@
 import {
   Injectable,
+  ConflictException,
+  Logger,
   ForbiddenException,
   NotFoundException,
   ServiceUnavailableException,
   HttpException,
   HttpStatus,
   OnApplicationBootstrap,
-  Logger,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -17,53 +18,28 @@ import { Job, JobDocument, JobStatus } from './schemas/job.schema';
 import { UsersService } from '../users/users.service';
 import { RedisService } from '../../common/redis/redis.service';
 
+import { AiGatewayService, ModelCall } from '../ai-gateway/ai-gateway.service';
+
+export const JOB_BUDGET_MS = 360_000;
+export const BUSY_DELAY_MS = 30_000;
+
 @Injectable()
 export class JobsService implements OnApplicationBootstrap {
-  private readonly logger = new Logger(JobsService.name);
-
   constructor(
     @InjectModel(Job.name) private jobModel: Model<JobDocument>,
     @InjectQueue('analysis') private analysisQueue: Queue,
     private usersService: UsersService,
     private configService: ConfigService,
     private redisService: RedisService,
+    private gateway: AiGatewayService,
   ) {}
 
-  /**
-   * B-8: Al arrancar la aplicación, marca como 'error' los jobs que quedaron
-   * en estado 'processing' por más de 10 minutos (interrupción de servidor o reinicio).
-   */
   async onApplicationBootstrap() {
-    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
-    try {
-      const result = await this.jobModel.updateMany(
-        {
-          status: JobStatus.PROCESSING,
-          updatedAt: { $lt: tenMinutesAgo },
-        },
-        {
-          $set: {
-            status: JobStatus.ERROR,
-            errorCode: 'AI_UNAVAILABLE',
-            errorMessage: 'El análisis fue interrumpido por reinicio o indisponibilidad del servicio',
-          },
-        },
-      );
-      if (result.modifiedCount > 0) {
-        this.logger.warn(
-          `B-8: Se marcaron ${result.modifiedCount} trabajos colgados en estado ERROR`,
-        );
-      }
-    } catch (err: any) {
-      this.logger.error(`Error al limpiar trabajos colgados en bootstrap: ${err.message}`);
-    }
+    // No admitir solicitudes sin el índice que protege contra duplicados.
+    await this.jobModel.createIndexes();
   }
 
-  async create(
-    userId: string,
-    repoUrl: string,
-    requestId?: string,
-  ): Promise<JobDocument> {
+  async create(userId: string, repoUrl: string, requestId?: string): Promise<JobDocument> {
     // Kill-switch operativo
     const pauseFlag = this.configService.get<boolean>('ops.pauseAnalyses', false);
     const redisPause = await this.redisService.get('ops:pause_analyses');
@@ -79,63 +55,136 @@ export class JobsService implements OnApplicationBootstrap {
       throw new NotFoundException('Usuario no encontrado');
     }
 
-    // Idempotencia: retornar job activo existente (QUEUED o PROCESSING) para evitar cobro duplicado
-    const existingJob = await this.jobModel
+    const activeRepo = repoUrl
+      .toLowerCase()
+      .replace(/\/$/, '')
+      .replace(/\.git$/, '');
+    const findActive = () =>
+      this.jobModel
+        .findOne({
+          userId: new Types.ObjectId(userId),
+          $or: [{ activeRepo }, { repoUrl }],
+          status: { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
+        })
+        .sort({ createdAt: -1 })
+        .exec();
+    const existing = await findActive();
+    if (existing) return existing;
+
+    const previous = await this.jobModel
       .findOne({
         userId: new Types.ObjectId(userId),
-        repoUrl,
-        status: { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
+        repoKey: activeRepo,
+        status: JobStatus.DONE,
+        commitSha: { $type: 'string' },
       })
       .sort({ createdAt: -1 })
       .exec();
-
-    if (existingJob) {
-      return existingJob;
-    }
-
-    // B-5: Verificaciones de cuotas para usuarios en Modo Demo
-    if (user.isDemo) {
-      const demoLimit = this.configService.get<number>('demo.analysisLimit', 2);
-      if ((user.analysisCount ?? 0) >= demoLimit) {
-        throw new ForbiddenException({
-          errorCode: 'DEMO_LIMIT_REACHED',
-          message: `Has alcanzado el límite de ${demoLimit} análisis para esta sesión de demostración. Por favor, inicia sesión con GitHub para continuar.`,
-        });
-      }
-
-      // Verificación de tope diario global de análisis demo en Redis
-      const dailyLimit = this.configService.get<number>('demo.dailyAnalysisLimit', 50);
-      const today = new Date().toISOString().slice(0, 10);
-      const dailyKey = `demo:daily_count:${today}`;
-
-      const currentDailyStr = await this.redisService.get(dailyKey);
-      const currentDaily = parseInt(currentDailyStr || '0', 10);
-
-      if (currentDaily >= dailyLimit) {
-        throw new ForbiddenException({
-          errorCode: 'DEMO_LIMIT_REACHED',
-          message:
-            'Se ha alcanzado el límite diario global de análisis en modo demo. Por favor, inicia sesión con GitHub para continuar.',
-        });
-      }
-
-      await this.redisService.incrWithExpire(dailyKey, 86400 * 2);
-    } else {
-      // Verificación de cuota de plan gratuito
-      const FREE_LIMIT = 5;
-      if (user.plan === 'free' && (user.analysisCount ?? 0) >= FREE_LIMIT) {
-        throw new ForbiddenException({
-          errorCode: 'FREE_LIMIT_REACHED',
-          message: `Has alcanzado el límite de ${FREE_LIMIT} análisis para el plan gratuito. Elimina análisis anteriores para liberar espacio o actualiza a Pro.`,
-        });
+    if (previous) {
+      const sha = await this.gateway.publicRevision(repoUrl);
+      if (sha) {
+        const cached =
+          sha === previous.commitSha
+            ? previous
+            : await this.jobModel
+                .findOne({
+                  userId: new Types.ObjectId(userId),
+                  repoKey: activeRepo,
+                  status: JobStatus.DONE,
+                  commitSha: sha,
+                })
+                .sort({ createdAt: -1 })
+                .exec();
+        if (cached && (await this.usersService.hasDocument(userId, String(cached._id))))
+          return cached;
       }
     }
 
-    // Tope global diario y mensual operativo (fail-closed en producción vía incrWithExpire / incrByWithExpire)
-    const maxDailyGlobalAnalyses = this.configService.get<number>(
-      'ops.maxDailyGlobalAnalyses',
-      40,
+    await this.usersService.prepareQuota(userId);
+    let job: JobDocument;
+    try {
+      job = await this.jobModel.create({
+        userId: new Types.ObjectId(userId),
+        repoUrl,
+        activeRepo,
+        repoKey: activeRepo,
+        deadlineAt: new Date(Date.now() + JOB_BUDGET_MS),
+        admitted: false,
+        status: JobStatus.QUEUED,
+        stage: 'conectando',
+        expiresAt: user.expiresAt,
+      });
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) {
+        const winner = await findActive();
+        if (winner) return winner;
+      }
+      throw error;
+    }
+
+    const jobId = String(job._id);
+    const limit = this.usersService.analysisLimit(user);
+    try {
+      if (!(await this.usersService.reserveAnalysis(userId, jobId, limit))) {
+        throw new ForbiddenException({
+          errorCode: user.isDemo ? 'DEMO_LIMIT_REACHED' : 'FREE_LIMIT_REACHED',
+          message: `Has alcanzado el límite de ${limit} análisis. Elimina un documento o espera a que se libere un cupo.`,
+        });
+      }
+      await this.reserveBudget(jobId, user.isDemo);
+      const result = await this.jobModel.updateOne(
+        { _id: jobId, status: JobStatus.QUEUED, admitted: false },
+        { $set: { admitted: true } },
+      );
+      if (!result.modifiedCount) throw new ServiceUnavailableException('Admisión interrumpida');
+      job.admitted = true;
+    } catch (error) {
+      await this.updateStatus(jobId, JobStatus.ERROR, {
+        errorCode: 'ADMISSION_FAILED',
+        errorMessage: 'No se pudo admitir el análisis.',
+      });
+      throw error;
+    }
+    try {
+      await this.enqueue(job, requestId);
+    } catch {
+      const error = {
+        errorCode: 'QUEUE_UNAVAILABLE',
+        errorMessage: 'No se pudo encolar el análisis.',
+      };
+      await this.updateStatus(jobId, JobStatus.ERROR, error, true);
+      throw new ServiceUnavailableException({
+        errorCode: error.errorCode,
+        message: error.errorMessage,
+      });
+    }
+    return job;
+  }
+
+  async enqueue(job: JobDocument, requestId?: string) {
+    const jobId = String(job._id);
+    await this.analysisQueue.add(
+      'analyze-repo',
+      {
+        jobId,
+        userId: String(job.userId),
+        repoUrl: job.repoUrl,
+        requestId,
+        deadline: job.deadlineAt?.getTime(),
+      },
+      {
+        jobId,
+        attempts: 2,
+        backoff: { type: 'fixed', delay: BUSY_DELAY_MS },
+        removeOnComplete: { age: 86400, count: 1000 },
+        removeOnFail: { age: 86400, count: 1000 },
+      },
     );
+  }
+
+  private async reserveBudget(jobId: string, isDemo: boolean) {
+    // Tope global diario y mensual operativo (fail-closed en producción vía incrWithExpire / incrByWithExpire)
+    const maxDailyGlobalAnalyses = this.configService.get<number>('ops.maxDailyGlobalAnalyses', 40);
     const maxDailyGlobalRequests = this.configService.get<number>(
       'ops.maxDailyGlobalRequests',
       maxDailyGlobalAnalyses,
@@ -149,17 +198,13 @@ export class JobsService implements OnApplicationBootstrap {
       25000,
     );
     const maxDailyUsdCap = this.configService.get<number>('ops.maxDailyUsdCap', 2.0);
-    const maxMonthlyUsdCap = this.configService.get<number>(
-      'ops.maxMonthlyUsdCap',
-      20.0,
-    );
+    const maxMonthlyUsdCap = this.configService.get<number>('ops.maxMonthlyUsdCap', 20.0);
     const estimatedCostPerAnalysisUsd = this.configService.get<number>(
       'ops.estimatedCostPerAnalysisUsd',
       0.05,
     );
 
-    const safeCost =
-      estimatedCostPerAnalysisUsd > 0 ? estimatedCostPerAnalysisUsd : 0.05;
+    const safeCost = estimatedCostPerAnalysisUsd > 0 ? estimatedCostPerAnalysisUsd : 0.05;
     const effectiveDailyCap = Math.min(
       maxDailyGlobalAnalyses,
       maxDailyGlobalRequests,
@@ -175,112 +220,123 @@ export class JobsService implements OnApplicationBootstrap {
     const dailyGlobalKey = `ops:daily_analyses:${today}`;
     const monthlyGlobalKey = `ops:monthly_analyses:${month}`;
 
-    const dailyRequests = await this.redisService.incrWithExpire(
-      dailyRequestsKey,
-      86400 * 2,
-    );
-    if (dailyRequests > effectiveDailyCap) {
+    const ttl = 86400 * 2;
+    const entries = [
+      { key: dailyRequestsKey, amount: 1, limit: maxDailyGlobalRequests, ttl },
+      { key: dailyTokensKey, amount: estimatedTokensPerAnalysis, limit: maxDailyGlobalTokens, ttl },
+      { key: dailyGlobalKey, amount: 1, limit: effectiveDailyCap, ttl },
+      { key: monthlyGlobalKey, amount: 1, limit: effectiveMonthlyCap, ttl: 86400 * 35 },
+    ];
+    const demoKey = `demo:daily_count:${today}`;
+    if (isDemo)
+      entries.push({
+        key: demoKey,
+        amount: 1,
+        limit: this.configService.get<number>('demo.dailyAnalysisLimit', 50),
+        ttl,
+      });
+    const denied = await this.redisService.reserveBudget(jobId, entries);
+    if (denied === demoKey)
+      throw new ForbiddenException({
+        errorCode: 'DEMO_LIMIT_REACHED',
+        message: 'Se alcanzó el límite diario de demostraciones.',
+      });
+    if (denied)
       throw new HttpException(
         {
           errorCode: 'DAILY_CAP_REACHED',
           message:
-            'Se ha alcanzado el límite diario de solicitudes (Free Tier). Puedes explorar el demo interactivo en /demo o intentar nuevamente mañana.',
+            'Se alcanzó el límite operativo de análisis. Puedes explorar /demo o intentar más tarde.',
         },
         HttpStatus.TOO_MANY_REQUESTS,
       );
-    }
+  }
 
-    const dailyTokens = await this.redisService.incrByWithExpire(
-      dailyTokensKey,
-      estimatedTokensPerAnalysis,
-      86400 * 2,
+  async claimDispatch(id: string) {
+    const result = await this.jobModel.updateOne(
+      { _id: id, status: JobStatus.PROCESSING, dispatched: { $ne: true } },
+      { $set: { dispatched: true } },
     );
-    if (dailyTokens > maxDailyGlobalTokens) {
-      throw new HttpException(
-        {
-          errorCode: 'DAILY_CAP_REACHED',
-          message:
-            'Se ha alcanzado el límite diario de tokens de IA (Free Tier). Puedes explorar el demo interactivo en /demo o intentar nuevamente mañana.',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
+    return result.modifiedCount === 1;
+  }
 
-    const dailyCount = await this.redisService.incrWithExpire(
-      dailyGlobalKey,
-      86400 * 2,
+  async recordUsage(id: string, calls: ModelCall[], commitSha?: string) {
+    const tokensUsed = calls.reduce((total, call) => total + (call.totalTokens ?? 0), 0);
+    const partialUsage = calls.some((call) => call.totalTokens == null);
+    const updated = await this.jobModel.updateOne(
+      { _id: id, calls: { $exists: false } },
+      { $set: { calls, tokensUsed, partialUsage, usagePending: true, commitSha } },
     );
-    if (dailyCount > effectiveDailyCap) {
-      throw new HttpException(
-        {
-          errorCode: 'DAILY_CAP_REACHED',
-          message:
-            'Se ha alcanzado el límite operativo diario global de análisis. Puedes probar la demostración en /demo o intentar nuevamente mañana.',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
+    if (updated.modifiedCount) await this.settleUsage(id, tokensUsed, calls.length, partialUsage);
+    return tokensUsed;
+  }
 
-    const monthlyCount = await this.redisService.incrWithExpire(
-      monthlyGlobalKey,
-      86400 * 35,
-    );
-    if (monthlyCount > effectiveMonthlyCap) {
-      throw new HttpException(
-        {
-          errorCode: 'DAILY_CAP_REACHED',
-          message:
-            'Se ha alcanzado el límite operativo mensual de análisis. Puedes probar la demostración en /demo o intentar nuevamente más tarde.',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
-    const job = await this.jobModel.create({
-      userId: new Types.ObjectId(userId),
-      repoUrl,
-      status: JobStatus.QUEUED,
-      stage: 'conectando',
-      expiresAt: user.expiresAt, // Limpieza automática TTL si es usuario demo
-    });
-
-    // B-8: Opciones de cola con reintentos controlados, backoff, retención 24h y compensación
+  async settleUsage(id: string, tokens: number, requests: number, partial: boolean) {
     try {
-      await this.analysisQueue.add(
-        'analyze-repo',
-        {
-          jobId: (job as any)._id.toString(),
-          userId,
-          repoUrl,
-          requestId,
-        },
-        {
-          attempts: 2,
-          backoff: {
-            type: 'exponential',
-            delay: 3000,
-          },
-          removeOnComplete: { age: 86400, count: 1000 },
-          removeOnFail: { age: 86400, count: 1000 },
-        },
+      await this.redisService.settleBudget(id, tokens, requests, partial);
+      await this.jobModel.updateOne(
+        { _id: id },
+        { $unset: { usagePending: 1 } },
+        { timestamps: false },
       );
-    } catch (queueError: any) {
-      this.logger.error(
-        `Error al encolar job ${(job as any)._id}: ${queueError?.message ?? queueError}`,
-      );
-      await this.updateStatus((job as any)._id.toString(), JobStatus.ERROR, {
-        errorCode: 'QUEUE_UNAVAILABLE',
-        errorMessage:
-          'No se pudo encolar el análisis temporalmente. Por favor, intenta nuevamente.',
-      });
-      throw new ServiceUnavailableException({
-        errorCode: 'QUEUE_UNAVAILABLE',
-        message:
-          'No se pudo encolar el análisis temporalmente. Por favor, intenta nuevamente.',
-      });
+    } catch {
+      // El recuperador vuelve a intentar la conciliación sin invocar al motor.
+      return false;
     }
+    return true;
+  }
 
-    return job;
+  async active(userId: string) {
+    return this.jobModel
+      .find({
+        userId: new Types.ObjectId(userId),
+        status: { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
+        admitted: { $ne: false },
+      })
+      .select('repoUrl status stage progress createdAt updatedAt')
+      .sort({ createdAt: -1 })
+      .exec();
+  }
+
+  async cancel(id: string, userId: string) {
+    const owner = new Types.ObjectId(userId);
+    // El worker compite por el mismo estado. Solo una transición puede ganar.
+    const job =
+      (await this.jobModel
+        .findOneAndUpdate(
+          {
+            _id: id,
+            userId: owner,
+            status: JobStatus.QUEUED,
+            admitted: true,
+            dispatched: { $ne: true },
+          },
+          {
+            $set: { status: JobStatus.CANCELLED, stage: 'cancelado', cancellationPending: true },
+            $unset: { activeRepo: 1 },
+          },
+          { returnDocument: 'after' },
+        )
+        .exec()) ?? (await this.jobModel.findOne({ _id: id, userId: owner }).exec());
+    if (!job) throw new NotFoundException('Trabajo no encontrado');
+    if (job.status !== JobStatus.CANCELLED) {
+      throw new ConflictException('El análisis ya salió de la cola.');
+    }
+    if (job.cancellationPending) await this.finishCancellation(job);
+    return { status: JobStatus.CANCELLED, stage: 'cancelado', progress: 0 };
+  }
+
+  async finishCancellation(job: JobDocument) {
+    const id = String(job._id);
+    try {
+      await this.usersService.releaseAnalysis(String(job.userId), id);
+      if (!(await this.redisService.refundBudget(id))) return;
+      const queued = await this.analysisQueue.getJob(id);
+      if (queued && !(await queued.isActive())) await queued.remove();
+      await this.jobModel.updateOne({ _id: id }, { $unset: { cancellationPending: 1 } });
+    } catch {
+      Logger.warn(`Cancelación pendiente de conciliación para ${id}`, JobsService.name);
+    }
   }
 
   async findById(id: string): Promise<JobDocument | null> {
@@ -294,11 +350,38 @@ export class JobsService implements OnApplicationBootstrap {
       .exec();
   }
 
+  async complete(jobId: string, doc: { _id: unknown; tokensUsed: number }, durationMs?: number) {
+    return this.updateStatus(jobId, JobStatus.DONE, {
+      documentationId: String(doc._id),
+      tokensUsed: doc.tokensUsed,
+      durationMs,
+      progress: 100,
+      stage: 'completado',
+    });
+  }
+
   async updateStatus(
     id: string,
     status: JobStatus,
     extra: Partial<Job> = {},
-  ): Promise<void> {
-    await this.jobModel.updateOne({ _id: id }, { $set: { status, ...extra } });
+    onlyQueued = false,
+  ): Promise<boolean> {
+    const terminal = status === JobStatus.ERROR || status === JobStatus.DONE;
+    const previous = await this.jobModel
+      .findOneAndUpdate(
+        {
+          _id: id,
+          status: onlyQueued ? JobStatus.QUEUED : { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
+        },
+        { $set: { ...extra, status }, ...(terminal ? { $unset: { activeRepo: 1 } } : {}) },
+      )
+      .exec();
+    if (previous && status === JobStatus.ERROR) {
+      await this.usersService.releaseAnalysis(String(previous.userId), id);
+      if (previous.status === JobStatus.QUEUED || (previous.admitted && !previous.dispatched)) {
+        await this.redisService.refundBudget(id);
+      }
+    }
+    return !!previous;
   }
 }

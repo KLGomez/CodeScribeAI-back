@@ -1,9 +1,4 @@
-import {
-  Injectable,
-  OnModuleDestroy,
-  Logger,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 
@@ -28,9 +23,7 @@ export class RedisService implements OnModuleDestroy {
         lazyConnect: true,
         maxRetriesPerRequest: 1,
         enableOfflineQueue: false,
-        retryStrategy: isProd
-          ? (times) => Math.min(times * 500, 5000)
-          : () => null, // No reintentar en bucle infinito si no hay Redis local
+        retryStrategy: isProd ? (times) => Math.min(times * 500, 5000) : () => null, // No reintentar en bucle infinito si no hay Redis local
       });
 
       this.client.on('ready', () => {
@@ -43,6 +36,98 @@ export class RedisService implements OnModuleDestroy {
     } catch {
       this.useFallback = true;
     }
+  }
+
+  async reserveBudget(
+    jobId: string,
+    entries: { key: string; amount: number; limit: number; ttl: number }[],
+  ): Promise<string | null> {
+    if (!(await this.ensureConnection()) || !this.client) {
+      throw new ServiceUnavailableException('No se pudo verificar la cuota de análisis');
+    }
+    // Primero validar todos los contadores, después incrementar en la misma operación.
+    const script = `
+      local marker = KEYS[#KEYS]
+      if redis.call('EXISTS', marker) == 1 then return false end
+      for i=1,#KEYS-1 do
+        local key = KEYS[i]
+        local value = tonumber(redis.call('GET',key) or '0')
+        if value + tonumber(ARGV[3*i-2]) > tonumber(ARGV[3*i-1]) then return key end
+      end
+      for i=1,#KEYS-1 do
+        local key = KEYS[i]
+        redis.call('HSET',marker,key,ARGV[3*i-2])
+        redis.call('INCRBY',key,ARGV[3*i-2])
+        redis.call('EXPIRE',key,ARGV[3*i])
+      end
+      redis.call('EXPIRE',marker,86400)
+      return false
+    `;
+    try {
+      const denied = await this.client.eval(
+        script,
+        entries.length + 1,
+        ...entries.map((entry) => entry.key),
+        `ops:reservation:${jobId}`,
+        ...entries.flatMap((entry) => [entry.amount, entry.limit, entry.ttl]),
+      );
+      return typeof denied === 'string' ? denied : null;
+    } catch {
+      throw new ServiceUnavailableException('No se pudo reservar la cuota de análisis');
+    }
+  }
+
+  // Reemplaza la reserva una sola vez y en las claves del día de admisión.
+  async settleBudget(jobId: string, tokens: number, requests: number, partial: boolean) {
+    if (!(await this.ensureConnection()) || !this.client) throw new ServiceUnavailableException();
+    await this.client.eval(
+      `
+      local entries = redis.call('HGETALL', KEYS[1])
+      for i=1,#entries,2 do
+        local key = entries[i]
+        local reserved = tonumber(entries[i+1])
+        local actual = nil
+        if string.match(key, '^ops:daily_tokens:') then
+          actual = tonumber(ARGV[1])
+          if ARGV[3] == '1' then actual = math.max(reserved, actual) end
+        elseif string.match(key, '^ops:daily_requests:') then
+          actual = tonumber(ARGV[2])
+        end
+        if actual and redis.call('EXISTS',key) == 1 then
+          redis.call('INCRBY', key, actual - reserved)
+        end
+      end
+      return redis.call('DEL', KEYS[1])
+    `,
+      1,
+      `ops:reservation:${jobId}`,
+      tokens,
+      requests,
+      partial ? 1 : 0,
+    );
+  }
+
+  // Solo se devuelve el presupuesto si el análisis nunca llegó a ejecutarse.
+  async refundBudget(jobId: string): Promise<boolean> {
+    if (!(await this.ensureConnection()) || !this.client) {
+      this.logger.warn(`Redis no disponible para devolver la reserva de ${jobId}`);
+      return false;
+    }
+    await this.client.eval(
+      `
+      local entries = redis.call('HGETALL', KEYS[1])
+      for i=1,#entries,2 do
+        local current = tonumber(redis.call('GET',entries[i]) or '0')
+        if current >= tonumber(entries[i+1]) then
+          redis.call('DECRBY',entries[i],entries[i+1])
+        end
+      end
+      return redis.call('DEL', KEYS[1])
+    `,
+      1,
+      `ops:reservation:${jobId}`,
+    );
+    return true;
   }
 
   private isProduction(): boolean {
@@ -139,18 +224,10 @@ export class RedisService implements OnModuleDestroy {
     return this.incrByWithExpire(key, 1, ttlSeconds);
   }
 
-  async incrByWithExpire(
-    key: string,
-    amount: number,
-    ttlSeconds: number,
-  ): Promise<number> {
+  async incrByWithExpire(key: string, amount: number, ttlSeconds: number): Promise<number> {
     if ((await this.ensureConnection()) && this.client) {
       try {
-        const res = await this.client
-          .multi()
-          .incrby(key, amount)
-          .expire(key, ttlSeconds)
-          .exec();
+        const res = await this.client.multi().incrby(key, amount).expire(key, ttlSeconds).exec();
         const firstErr = res?.[0]?.[0];
         if (firstErr) {
           throw firstErr;

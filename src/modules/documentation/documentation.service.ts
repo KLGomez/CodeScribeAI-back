@@ -8,10 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import {
-  Documentation,
-  DocumentationDocument,
-} from './schemas/documentation.schema';
+import { Documentation, DocumentationDocument } from './schemas/documentation.schema';
 import { User, UserDocument } from '../users/schemas/user.schema';
 
 @Injectable()
@@ -39,7 +36,21 @@ export class DocumentationService {
       jobId: data.jobId ? new Types.ObjectId(data.jobId.toString()) : undefined,
     };
 
-    return this.docModel.create(payload);
+    if (!payload.jobId) throw new BadRequestException('Falta el trabajo asociado');
+    return this.docModel
+      .findOneAndUpdate(
+        { jobId: payload.jobId, userId: payload.userId },
+        { $setOnInsert: payload },
+        { upsert: true, returnDocument: 'after', runValidators: true },
+      )
+      .exec();
+  }
+
+  async findByJob(jobId: string, userId: string) {
+    return this.docModel
+      .findOne({ jobId: new Types.ObjectId(jobId), userId: new Types.ObjectId(userId) })
+      .select('_id tokensUsed')
+      .exec();
   }
 
   /**
@@ -78,10 +89,6 @@ export class DocumentationService {
       .exec();
   }
 
-  /**
-   * Elimina de forma física y definitiva un documento tras verificar la pertenencia,
-   * y despacha la señal de limpieza al microservicio de Python.
-   */
   async delete(id: string, userId: string): Promise<{ success: boolean; message: string }> {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Identificador de documentación inválido');
@@ -101,16 +108,26 @@ export class DocumentationService {
       throw new ForbiddenException('No tienes permiso para eliminar esta documentación');
     }
 
-    // 3. Borrado Físico Definitivo en MongoDB (sin borrado lógico)
-    await this.docModel.findByIdAndDelete(id).exec();
+    const removed = await this.docModel.findOneAndDelete({ _id: id, userId: doc.userId }).exec();
+    if (!removed) throw new NotFoundException('Documento ya eliminado');
 
-    // 4. Decrementar analysisCount de forma segura (sin bajar de 0) para liberar cuota
-    await this.userModel
+    // Solo el ganador del borrado libera la reserva. La próxima admisión
+    // reconcilia el contador si el proceso se interrumpe entre escrituras.
+    const jobId = String(removed.jobId);
+    const result = await this.userModel
       .updateOne(
-        { _id: doc.userId, analysisCount: { $gt: 0 } },
-        { $inc: { analysisCount: -1 } },
+        { _id: doc.userId, analysisJobs: jobId },
+        { $pull: { analysisJobs: jobId }, $inc: { analysisCount: -1 } },
       )
       .exec();
+    if (!result.matchedCount) {
+      await this.userModel
+        .updateOne(
+          { _id: doc.userId, analysisJobs: { $exists: false }, analysisCount: { $gt: 0 } },
+          { $inc: { analysisCount: -1 } },
+        )
+        .exec();
+    }
 
     this.logger.log(`Documentación ${id} eliminada físicamente de MongoDB por usuario ${userId}`);
 

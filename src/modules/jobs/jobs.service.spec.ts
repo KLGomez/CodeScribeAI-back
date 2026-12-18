@@ -1,8 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import {
-  HttpException,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { JobsService } from './jobs.service';
 import { JobStatus } from './schemas/job.schema';
@@ -17,7 +14,10 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
   const mockJobModel = {
     findOne: vi.fn(),
     create: vi.fn(),
-    updateOne: vi.fn().mockReturnValue({ exec: vi.fn() }),
+    updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }),
+    findOneAndUpdate: vi
+      .fn()
+      .mockReturnValue({ exec: vi.fn().mockResolvedValue({ userId, status: JobStatus.QUEUED }) }),
     updateMany: vi.fn(),
   };
 
@@ -27,6 +27,10 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
 
   const mockUsersService = {
     findById: vi.fn(),
+    analysisLimit: vi.fn().mockReturnValue(5),
+    prepareQuota: vi.fn(),
+    reserveAnalysis: vi.fn().mockResolvedValue(true),
+    releaseAnalysis: vi.fn(),
   };
 
   const mockConfigService = {
@@ -47,16 +51,15 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
 
   const mockRedisService = {
     get: vi.fn().mockResolvedValue(null),
-    incrWithExpire: vi.fn().mockResolvedValue(1),
-    incrByWithExpire: vi.fn().mockResolvedValue(25000),
+    reserveBudget: vi.fn(),
+    refundBudget: vi.fn(),
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
     pauseAnalyses = false;
     mockRedisService.get.mockResolvedValue(null);
-    mockRedisService.incrWithExpire.mockResolvedValue(1);
-    mockRedisService.incrByWithExpire.mockResolvedValue(25000);
+    mockRedisService.reserveBudget.mockResolvedValue(null);
     mockUsersService.findById.mockResolvedValue({
       _id: userId,
       plan: 'free',
@@ -82,24 +85,23 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
       mockUsersService as any,
       mockConfigService as any,
       mockRedisService as any,
+      {
+        publicRevision: vi.fn(),
+      } as unknown as import('../ai-gateway/ai-gateway.service').AiGatewayService,
     );
   });
 
   it('debe rechazar con SERVICE_PAUSED (503) cuando ops.pauseAnalyses está activo', async () => {
     pauseAnalyses = true;
 
-    await expect(service.create(userId, repoUrl)).rejects.toThrow(
-      ServiceUnavailableException,
-    );
+    await expect(service.create(userId, repoUrl)).rejects.toThrow(ServiceUnavailableException);
     expect(mockJobModel.create).not.toHaveBeenCalled();
   });
 
   it('debe rechazar con SERVICE_PAUSED (503) cuando ops:pause_analyses === "1" en Redis', async () => {
     mockRedisService.get.mockResolvedValueOnce('1');
 
-    await expect(service.create(userId, repoUrl)).rejects.toThrow(
-      ServiceUnavailableException,
-    );
+    await expect(service.create(userId, repoUrl)).rejects.toThrow(ServiceUnavailableException);
   });
 
   it('debe retornar el job existente si ya hay uno en QUEUED o PROCESSING para ese userId y repoUrl (idempotencia)', async () => {
@@ -118,13 +120,13 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
     const result = await service.create(userId, repoUrl);
 
     expect(result).toBe(existingJob);
-    expect(mockRedisService.incrWithExpire).not.toHaveBeenCalled();
+    expect(mockRedisService.reserveBudget).not.toHaveBeenCalled();
     expect(mockJobModel.create).not.toHaveBeenCalled();
     expect(mockQueue.add).not.toHaveBeenCalled();
   });
 
   it('debe rechazar con 429 DAILY_CAP_REACHED cuando se supera el tope diario global', async () => {
-    mockRedisService.incrWithExpire.mockResolvedValueOnce(41);
+    mockRedisService.reserveBudget.mockResolvedValueOnce('ops:daily_requests');
 
     let caught: any;
     try {
@@ -136,7 +138,8 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
     expect(caught).toBeInstanceOf(HttpException);
     expect(caught.getStatus()).toBe(429);
     expect(caught.getResponse()).toMatchObject({ errorCode: 'DAILY_CAP_REACHED' });
-    expect(mockJobModel.create).not.toHaveBeenCalled();
+    expect(mockQueue.add).not.toHaveBeenCalled();
+    expect(mockUsersService.releaseAnalysis).toHaveBeenCalledTimes(1);
   });
 
   it('debe marcar el Job como ERROR (QUEUE_UNAVAILABLE) si falla analysisQueue.add', async () => {
@@ -149,13 +152,14 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
     });
     mockQueue.add.mockRejectedValueOnce(new Error('Redis down'));
 
-    await expect(service.create(userId, repoUrl)).rejects.toThrow(
-      ServiceUnavailableException,
-    );
+    await expect(service.create(userId, repoUrl)).rejects.toThrow(ServiceUnavailableException);
 
-    expect(mockJobModel.updateOne).toHaveBeenCalledWith(
-      { _id: createdId.toString() },
+    expect(mockUsersService.releaseAnalysis).toHaveBeenCalledWith(userId, createdId.toString());
+    expect(mockRedisService.refundBudget).toHaveBeenCalledWith(String(createdId));
+    expect(mockJobModel.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: createdId.toString(), status: JobStatus.QUEUED },
       {
+        $unset: { activeRepo: 1 },
         $set: expect.objectContaining({
           status: JobStatus.ERROR,
           errorCode: 'QUEUE_UNAVAILABLE',
@@ -179,7 +183,7 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
   });
 
   it('debe medir ops:daily_requests y ops:daily_tokens en Redis y rechazar con 429 DAILY_CAP_REACHED e invitación a /demo al superar tokens diarios (S-2.3)', async () => {
-    mockRedisService.incrByWithExpire.mockResolvedValueOnce(1500001);
+    mockRedisService.reserveBudget.mockResolvedValueOnce('ops:daily_tokens');
 
     let caught: any;
     try {
@@ -188,14 +192,20 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
       caught = err;
     }
 
-    expect(mockRedisService.incrWithExpire).toHaveBeenCalledWith(
-      expect.stringMatching(/^ops:daily_requests:\d{4}-\d{2}-\d{2}$/),
-      86400 * 2,
-    );
-    expect(mockRedisService.incrByWithExpire).toHaveBeenCalledWith(
-      expect.stringMatching(/^ops:daily_tokens:\d{4}-\d{2}-\d{2}$/),
-      25000,
-      86400 * 2,
+    expect(mockRedisService.reserveBudget).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: expect.stringMatching(/^ops:daily_requests:\d{4}-\d{2}-\d{2}$/),
+          amount: 1,
+          ttl: 172800,
+        }),
+        expect.objectContaining({
+          key: expect.stringMatching(/^ops:daily_tokens:/),
+          amount: 25000,
+          ttl: 172800,
+        }),
+      ]),
     );
     expect(caught).toBeInstanceOf(HttpException);
     expect(caught.getStatus()).toBe(429);
@@ -203,6 +213,7 @@ describe('JobsService (ACT-03, ACT-04, ACT-10)', () => {
       errorCode: 'DAILY_CAP_REACHED',
       message: expect.stringContaining('/demo'),
     });
-    expect(mockJobModel.create).not.toHaveBeenCalled();
+    expect(mockQueue.add).not.toHaveBeenCalled();
+    expect(mockUsersService.releaseAnalysis).toHaveBeenCalledTimes(1);
   });
 });
