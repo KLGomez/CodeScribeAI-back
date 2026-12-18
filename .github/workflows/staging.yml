@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: KLGomez/CodeScribeAI-motor-ai
-          ref: c69e7da9d911a821d4b96ff73599764aab1a2402
+          ref: 236ebfa91936b0bb3900f15a080b248e35d29ccc
           path: motor
           persist-credentials: false
       - name: Levantar los cinco servicios, probar y retirar el entorno

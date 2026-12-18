@@ -8,7 +8,9 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.cookies import SimpleCookie
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "cscheck-" + secrets.token_hex(5)
@@ -88,7 +90,32 @@ def request(path, token="", body=None, expected=200, method=None):
             raise RuntimeError("SSE cerrado sin resultado")
         return json.loads(res.read() or b"{}")
 
-def smoke():
+def oauth_start():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(API + "/auth/github", timeout=10):
+            raise RuntimeError("Falta redirección OAuth")
+    except urllib.error.HTTPError as response:
+        with response:
+            check(response.code == 302, "Inicio OAuth fallido")
+            url = urllib.parse.urlsplit(response.headers["Location"])
+            check((url.scheme, url.netloc, url.path) == ("https", "github.com", "/login/oauth/authorize"),
+                  "Destino OAuth incorrecto")
+            query = urllib.parse.parse_qs(url.query)
+            check(query["redirect_uri"] == [ENV["GITHUB_CALLBACK_URL"]], "Callback incorrecto")
+            check(query["client_id"] == [ENV["GITHUB_CLIENT_ID"]], "Cliente incorrecto")
+            cookie = SimpleCookie(response.headers["Set-Cookie"])["oauth_state"]
+            check(cookie["secure"] and cookie["httponly"] and cookie["samesite"].lower() == "lax",
+                  "Cookie OAuth insegura")
+            check(cookie.value and query["state"] == [cookie.value], "Estado OAuth incorrecto")
+    request("/auth/github/callback?state=invalid", expected=401)
+    print("PASS inicio OAuth, cookie, callback y rechazo de estado inválido")
+
+def smoke(restart=None):
     for route in ("/", "/demo", "/privacidad", "/dashboard"):
         with urllib.request.urlopen(FRONT + route, timeout=10) as res:
             check(res.headers.get("X-Frame-Options") == "DENY", "Falta protección de iframe")
@@ -96,6 +123,7 @@ def smoke():
             html = res.read()
             check(b'id="root"' in html and b"%VITE_" not in html, "HTML incompleto")
     check(request("/ready")["status"] == "ready", "API no disponible")
+    oauth_start()
     request("/jobs/active", expected=401)
     request("/ops/summary", expected=401)
     token = request("/auth/demo", body={}, expected=201)["token"]
@@ -112,6 +140,12 @@ def smoke():
     check(analyze("sample") == job, "No se reutilizó el resultado")
     usage = request("/users/me/usage", token)
     check(usage["totalTokens"] == 20 and usage["used"] == 1, "Consumo inválido")
+    if restart:
+        restart()
+        check(request("/users/me/usage", token) == usage, "Consumo alterado al reiniciar")
+        check("Prueba de lanzamiento" in request(doc, token)["content"], "Documento perdido")
+        check(analyze("sample") == job, "Caché perdida al reiniciar")
+        print("PASS sesión, documento, cuota y caché tras reiniciar la API")
     failed = request("/jobs/" + analyze("missing") + "/stream", token)
     check(failed.get("errorCode") == "REPO_NOT_FOUND", "Error de repositorio incorrecto")
     request(doc, token, method="DELETE")
@@ -172,7 +206,10 @@ def main():
             compose("build")
         try:
             compose("up", "--no-build", "-d", "--wait", "--wait-timeout", "180")
-            smoke()
+            def restart_backend():
+                compose("up", "--no-build", "--no-deps", "--force-recreate", "-d",
+                        "--wait", "--wait-timeout", "180", "backend")
+            smoke(restart_backend)
             backup(directory)
             print("PASS staging local")
         finally:
