@@ -43,6 +43,17 @@ export class JobsController {
     return this.jobsService.findByUser((user as any)._id.toString());
   }
 
+  @Get('active')
+  active(@CurrentUser() user: UserDocument) {
+    return this.jobsService.active(String(user._id));
+  }
+
+  @Post(':id/cancel')
+  cancel(@Param('id') id: string, @CurrentUser() user: UserDocument) {
+    if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Identificador inválido');
+    return this.jobsService.cancel(id, String(user._id));
+  }
+
   @Get(':id')
   async findOne(@Param('id') id: string, @CurrentUser() user: UserDocument) {
     if (!Types.ObjectId.isValid(id)) {
@@ -85,7 +96,9 @@ export class JobsController {
     // Límite de 3 streams simultáneos por usuario
     const active = this.activeStreamsByUser.get(userId) || 0;
     if (active >= 3) {
-      throw new ForbiddenException('Has alcanzado el límite de 3 conexiones de streaming simultáneas');
+      throw new ForbiddenException(
+        'Has alcanzado el límite de 3 conexiones de streaming simultáneas',
+      );
     }
     this.activeStreamsByUser.set(userId, active + 1);
 
@@ -120,7 +133,7 @@ export class JobsController {
       takeWhile(
         (event) => {
           const { status } = JSON.parse(event.data as string);
-          return status !== JobStatus.DONE && status !== JobStatus.ERROR;
+          return status === JobStatus.QUEUED || status === JobStatus.PROCESSING;
         },
         true, // emit the terminal event before completing
       ),

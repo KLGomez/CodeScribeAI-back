@@ -30,6 +30,16 @@ export class UsersController {
     };
   }
 
+  @Get('me/usage')
+  async getUsage(@CurrentUser() user: UserDocument) {
+    const usage = await this.usersService.usage(String(user._id));
+    return {
+      ...usage,
+      used: user.analysisCount,
+      limit: this.usersService.analysisLimit(user) ?? null,
+    };
+  }
+
   @Delete('me')
   @HttpCode(HttpStatus.OK)
   async deleteAccount(@CurrentUser() user: any) {
@@ -46,4 +56,3 @@ export class UsersController {
     };
   }
 }
-
