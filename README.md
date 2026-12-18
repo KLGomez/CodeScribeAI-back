@@ -133,3 +133,33 @@ npm run lint
 # Compilación de producción
 npm run build
 ```
+
+## Consistencia de análisis
+
+Cada usuario reserva un cupo por trabajo activo o documento conservado. La primera admisión reconstruye las reservas de las cuentas existentes. Las siguientes admisiones corrigen diferencias tras interrupciones. El backend crea el índice único parcial de repositorios activos al arrancar. Para actualizar, conviene drenar los workers antiguos antes de iniciar los nuevos, ya que la versión anterior incrementa el contador al terminar.
+
+El recuperador se ejecuta al arrancar y cada minuto. Revisa trabajos vencidos, admisiones pendientes de envío sin cambios durante un minuto y trabajos sin cambios durante diez minutos. El proceso respeta los que siguen en BullMQ, completa los que ya tienen documento y vuelve a encolar los admitidos que perdieron su entrada. Una admisión incompleta pasa a error. Redis debe permitir scripts Lua en una instancia independiente. Los límites operativos siguen basados en estimaciones.
+
+### Prueba de concurrencia local
+
+Desde el backend, con Docker y los puertos 37129 y 37130 libres, usar instancias descartables. La prueba escribe contadores operativos en Redis. No apuntar estos puertos a servicios compartidos.
+
+```powershell
+npm.cmd run build
+docker run -d --rm --name codescribe-f1-mongo -p 127.0.0.1:37129:27017 mongo:7.0
+docker run -d --rm --name codescribe-f1-redis -p 127.0.0.1:37130:6379 redis:7-alpine
+node --test test/consistency.integration.cjs
+docker stop codescribe-f1-mongo codescribe-f1-redis
+```
+
+## Consumo de IA
+
+Desplegar primero el motor y luego el backend. Los trabajos nuevos tienen un plazo de seis minutos desde la creación, incluida la cola. El motor aplica además su propio límite de tiempo. BullMQ permite un segundo envío tras 30 segundos si el motor responde AI_BUSY y queda tiempo suficiente. Las respuestas ambiguas no provocan una segunda generación automática.
+
+El endpoint autenticado GET /api/users/me/usage agrega los trabajos enviados desde la incorporación de estas métricas. Devuelve analyses, calls, inputTokens, outputTokens, totalTokens e incomplete. Los campos used y limit indican los cupos ocupados y el límite de la cuenta. Un límite null indica que el plan no tiene tope individual. Borrar un documento libera el cupo de almacenamiento y conserva el historial de consumo del trabajo. Los trabajos de demostración caducan con la sesión.
+
+GET /api/jobs/active devuelve los trabajos activos del usuario autenticado. POST /api/jobs/:id/cancel cambia el estado de queued a cancelled únicamente si el trabajo pertenece a esa cuenta y sigue en espera. Las cancelaciones repetidas son idempotentes. Devuelve 409 cuando el trabajo ya se inició y 404 si el identificador no corresponde a un trabajo de la cuenta. El recuperador reintenta la liberación del cupo y la limpieza de la cola tras una interrupción.
+
+Redis reserva solicitudes y tokens al admitir un trabajo. Después se ajustan los contadores del día original con las llamadas y los tokens informados. Si falta el total de alguna llamada se conserva como mínimo la estimación. Si Redis falla, la conciliación pendiente se vuelve a intentar cada minuto. La reserva vence a las 24 horas. El ajuste se hace después del consumo, por lo que varias llamadas en curso pueden exceder los límites. Los topes monetarios siguen usando el coste estimado por análisis.
+
+Se devuelve el trabajo anterior sin consumir otro cupo solo cuando el motor confirma el SHA público actual y el documento sigue existiendo para el mismo usuario y repositorio. Si no se confirma la revisión, se sigue el proceso normal. Un cambio de modelo o plantilla no invalida por sí solo los resultados anteriores.

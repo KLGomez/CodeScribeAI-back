@@ -4,7 +4,7 @@ FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --maxsockets=8 --fetch-retries=3
 
 COPY . .
 RUN npm run build
@@ -17,7 +17,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --maxsockets=8 --fetch-retries=3 --omit=dev
 
 COPY --from=builder /app/dist ./dist
 
