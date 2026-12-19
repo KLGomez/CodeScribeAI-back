@@ -23,6 +23,10 @@ node -e '
   }
 '
 [[ "$AI_SERVICE_URL" == https://* ]] || exit 1
+if [[ -n "${GOOGLE_VERIFICATION_FILE:-}" ]]; then
+  [[ "$GOOGLE_VERIFICATION_FILE" =~ ^google[a-f0-9]{16}\.html$ ]] || exit 1
+  printf 'google-site-verification: %s' "$GOOGLE_VERIFICATION_FILE" > "/var/www/html/$GOOGLE_VERIFICATION_FILE"
+fi
 cd /app
 setpriv --reuid=node --regid=node --init-groups node dist/main &
 nginx -g 'daemon off;' &
