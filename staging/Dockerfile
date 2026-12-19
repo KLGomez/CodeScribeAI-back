@@ -1,6 +1,6 @@
 FROM node:24-bookworm AS ui
 WORKDIR /ui
-RUN curl -fsSL --retry 3 https://codeload.github.com/KLGomez/CodeScribeAI-front/tar.gz/a673be680b1aac6771a8635d5a1b29032c2374e4 | tar xz --strip-components=1
+RUN curl -fsSL --retry 3 https://codeload.github.com/KLGomez/CodeScribeAI-front/tar.gz/7b37c1c84744dc31bfa80ea59a3c995dcbbe20a4 | tar xz --strip-components=1
 RUN npm ci --no-audit && VITE_API_URL=/api VITE_GITHUB_OAUTH_URL=/api/auth/github npm run build
 
 FROM node:24-bookworm AS api

@@ -90,6 +90,26 @@ def request(path, token="", body=None, expected=200, method=None):
             raise RuntimeError("SSE cerrado sin resultado")
         return json.loads(res.read() or b"{}")
 
+# Solo en el contenedor de prueba. Passport, Redis, Mongo y la firma JWT son reales.
+OAUTH_FIXTURE = """
+const { OAuth2 } = require('oauth');
+OAuth2.prototype.getOAuthAccessToken = function(code, params, done) {
+  if (code !== 'fixture-code' || params.redirect_uri !== process.env.GITHUB_CALLBACK_URL)
+    return done(new Error('Unexpected OAuth request'));
+  done(null, 'fixture-token', null, {});
+};
+OAuth2.prototype.get = function(url, token, done) {
+  if (token !== 'fixture-token') return done(new Error('Unexpected token'));
+  const responses = {
+    'https://api.github.com/user': {id: 91001, login: 'fixture-user', name: 'Staging'},
+    'https://api.github.com/user/emails': [{email: 'fixture@example.test', primary: true, verified: true}]
+  };
+  if (!responses[url]) return done(new Error('Unexpected profile request'));
+  done(null, JSON.stringify(responses[url]), {});
+};
+require('./dist/main');
+"""
+
 def oauth_start():
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args):
@@ -113,7 +133,29 @@ def oauth_start():
                   "Cookie OAuth insegura")
             check(cookie.value and query["state"] == [cookie.value], "Estado OAuth incorrecto")
     request("/auth/github/callback?state=invalid", expected=401)
-    print("PASS inicio OAuth, cookie, callback y rechazo de estado inválido")
+    def callback(status):
+        req = urllib.request.Request(
+            API + "/auth/github/callback?code=fixture-code&state=" + cookie.value,
+            headers={"Cookie": "oauth_state=" + cookie.value})
+        try:
+            with opener.open(req, timeout=15):
+                raise RuntimeError("Respuesta OAuth inesperada")
+        except urllib.error.HTTPError as response:
+            with response:
+                check(response.code == status, f"Callback HTTP {response.code}, esperado {status}")
+                return response.headers.get("Location")
+    target = urllib.parse.urlsplit(callback(302))
+    check(target._replace(query="").geturl() == ORIGIN + "/auth/callback", "Destino del navegador incorrecto")
+    args = urllib.parse.parse_qs(target.query)
+    check(set(args) == {"code"} and len(args["code"]) == 1, "Parámetros de retorno inesperados")
+    callback(401)
+    data = {"code": args["code"][0]}
+    session = request("/auth/exchange", body=data, expected=201)
+    request("/auth/exchange", body=data, expected=401)
+    check(session["user"]["username"] == "fixture-user" and not session["user"]["isDemo"],
+          "Identidad de GitHub inesperada")
+    request("/users/me/usage", session["token"])
+    print("PASS OAuth con GitHub simulado, sesión JWT y rechazo de estado y código reutilizados")
 
 def smoke(restart=None):
     for route in ("/", "/demo", "/privacidad", "/dashboard"):
@@ -196,7 +238,9 @@ def main():
   redis:
     ports: !reset []
   ai-service:
-    command: """ + json.dumps(["python", "-c", FIXTURE]) + "\n", encoding="utf8")
+    command: """ + json.dumps(["python", "-c", FIXTURE]) + """
+  backend:
+    command: """ + json.dumps(["node", "-e", OAUTH_FIXTURE]) + "\n", encoding="utf8")
         def compose(*options):
             subprocess.run(["docker", "compose", "--parallel", "1", "-p", PROJECT, "--env-file", str(empty),
                             "-f", str(ROOT / "docker-compose.yml"), "-f", str(override), *options],
