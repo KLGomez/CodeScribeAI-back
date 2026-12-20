@@ -1,6 +1,6 @@
 #!/bin/bash
 set -eu
-export FRONTEND_URL="${FRONTEND_URL:-${RENDER_EXTERNAL_URL:?}}"
+: "${FRONTEND_URL:?}"
 export GITHUB_CALLBACK_URL="${RENDER_EXTERNAL_URL:?}/api/auth/github/callback"
 export PORT=3001 REDIS_TLS=true
 export DEMO_ENABLED=false
@@ -9,7 +9,8 @@ export DEMO_ENABLED=false
 node -e '
   try {
     const frontend = new URL(process.env.FRONTEND_URL);
-    if (frontend.protocol !== "https:" || frontend.origin !== process.env.FRONTEND_URL) throw Error();
+    if (frontend.protocol !== "https:" || frontend.origin !== process.env.FRONTEND_URL ||
+        frontend.origin === new URL(process.env.RENDER_EXTERNAL_URL).origin) throw Error();
   } catch {
     console.error("FRONTEND_URL debe ser un origen HTTPS exacto sin ruta ni barra final");
     process.exit(1);
