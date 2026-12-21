@@ -71,6 +71,9 @@ export class Job {
   usagePending?: boolean;
 
   @Prop()
+  refundPending?: boolean;
+
+  @Prop()
   cancellationPending?: boolean;
 
   @Prop()
@@ -89,6 +92,7 @@ JobSchema.index(
   { cancellationPending: 1 },
   { partialFilterExpression: { cancellationPending: true } },
 );
+JobSchema.index({ refundPending: 1 }, { partialFilterExpression: { refundPending: true } });
 JobSchema.index({ userId: 1, repoKey: 1, commitSha: 1 });
 JobSchema.index({ usagePending: 1 }, { partialFilterExpression: { usagePending: true } });
 

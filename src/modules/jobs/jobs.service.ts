@@ -37,6 +37,45 @@ export class JobsService implements OnApplicationBootstrap {
   async onApplicationBootstrap() {
     // No admitir solicitudes sin el índice que protege contra duplicados.
     await this.jobModel.createIndexes();
+    // Reparación puntual de staging solo tras verificar en los logs que no hubo POST.
+    const verified = process.env.STAGING_VERIFIED_UNSENT_JOB;
+    if (
+      process.env.RENDER_EXTERNAL_URL?.startsWith('https://codescribe-stg-app-') &&
+      verified &&
+      /^[a-f0-9]{24}$/.test(verified)
+    ) {
+      await this.reconcileUnsent(verified);
+    }
+  }
+
+  async reconcileUnsent(id: string) {
+    const result = await this.jobModel.updateOne(
+      {
+        _id: id,
+        status: JobStatus.ERROR,
+        errorCode: 'AI_UNAVAILABLE',
+        admitted: true,
+        dispatched: true,
+        documentationId: { $exists: false },
+        calls: { $exists: false },
+        tokensUsed: { $exists: false },
+        usagePending: { $ne: true },
+      },
+      { $set: { dispatched: false, refundPending: true } },
+    );
+    if (result.modifiedCount) await this.finishRefund(id);
+  }
+
+  async finishRefund(id: string) {
+    try {
+      if (!(await this.redisService.refundBudget(id))) return;
+      await this.jobModel.updateOne(
+        { _id: id, refundPending: true },
+        { $unset: { refundPending: 1 } },
+      );
+    } catch {
+      Logger.warn('Devolución pendiente de conciliación', JobsService.name);
+    }
   }
 
   async create(userId: string, repoUrl: string, requestId?: string): Promise<JobDocument> {
@@ -365,21 +404,33 @@ export class JobsService implements OnApplicationBootstrap {
     status: JobStatus,
     extra: Partial<Job> = {},
     onlyQueued = false,
+    onlyUndispatched = false,
   ): Promise<boolean> {
     const terminal = status === JobStatus.ERROR || status === JobStatus.DONE;
+    const refundOnFailure =
+      status === JobStatus.ERROR && (onlyUndispatched || onlyQueued || extra.dispatched === false);
     const previous = await this.jobModel
       .findOneAndUpdate(
         {
           _id: id,
+          ...(onlyUndispatched ? { dispatched: { $ne: true } } : {}),
           status: onlyQueued ? JobStatus.QUEUED : { $in: [JobStatus.QUEUED, JobStatus.PROCESSING] },
         },
-        { $set: { ...extra, status }, ...(terminal ? { $unset: { activeRepo: 1 } } : {}) },
+        {
+          $set: { ...extra, status, ...(refundOnFailure ? { refundPending: true } : {}) },
+          ...(terminal ? { $unset: { activeRepo: 1 } } : {}),
+        },
       )
       .exec();
     if (previous && status === JobStatus.ERROR) {
       await this.usersService.releaseAnalysis(String(previous.userId), id);
-      if (previous.status === JobStatus.QUEUED || (previous.admitted && !previous.dispatched)) {
-        await this.redisService.refundBudget(id);
+      if (
+        previous.status === JobStatus.QUEUED ||
+        (previous.admitted && (!previous.dispatched || extra.dispatched === false))
+      ) {
+        if (!refundOnFailure)
+          await this.jobModel.updateOne({ _id: id }, { $set: { refundPending: true } });
+        await this.finishRefund(id);
       }
     }
     return !!previous;

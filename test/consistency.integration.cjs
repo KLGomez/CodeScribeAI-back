@@ -132,6 +132,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
     const item = await queue.getJob(job.id);
     let calls = 0;
     const ai = {
+      waitUntilReady: async () => {},
       analyze: async () => {
         calls++;
         return { markdown: 'resultado', sections: [], tokensUsed: 42 };
@@ -201,6 +202,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
       const job = await jobs.create(id, url);
       revision = 'a'.repeat(40);
       const ai = {
+        waitUntilReady: async () => {},
         analyze: async () => ({
           markdown: 'doc',
           sections: [],
@@ -237,6 +239,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
       const id = await createUser('changed' + next);
       const job = await jobs.create(id, url);
       const ai = {
+        waitUntilReady: async () => {},
         analyze: async () => ({
           markdown: 'doc',
           sections: [],
@@ -273,6 +276,71 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
     assert.equal(await redis.get(key), reserved);
     assert.equal((await users.usage(id)).incomplete, 1);
   });
+  await t.test(
+    'arranque fallido devuelve el presupuesto sin despachar ni duplicar devoluciones',
+    async () => {
+      const id = await createUser('cold');
+      const key = 'ops:daily_requests:' + new Date().toISOString().slice(0, 10);
+      const before = await redis.get(key);
+      const job = await jobs.create(id, url);
+      const item = await queue.getJob(job.id);
+      const ai = {
+        waitUntilReady: async () => {
+          throw new Error('cold');
+        },
+        analyze: assert.fail,
+      };
+      await assert.rejects(new JobsProcessor(jobs, ai, docs, users, config).process(item));
+      assert.equal((await J.findById(job.id)).dispatched, undefined);
+      assert.equal(await count(id), 0);
+      assert.equal(await redis.get(key), before);
+      await jobs.updateStatus(job.id, 'error');
+      assert.equal(await redis.get(key), before);
+    },
+  );
+  await t.test('solo el motor que confirma cero llamadas permite devolver un envío', async () => {
+    const { HttpException } = require('@nestjs/common');
+    const key = 'ops:daily_requests:' + new Date().toISOString().slice(0, 10);
+    for (const reply of [{ calls: [] }, {}]) {
+      const id = await createUser('zero-' + String(!!reply.calls));
+      const before = Number(await redis.get(key));
+      const job = await jobs.create(id, url);
+      const ai = {
+        waitUntilReady: async () => {},
+        analyze: async () => {
+          throw new HttpException({ errorCode: 'AI_UNAVAILABLE', ...reply }, 502);
+        },
+      };
+      const item = await queue.getJob(job.id);
+      await assert.rejects(new JobsProcessor(jobs, ai, docs, users, config).process(item));
+      assert.equal(Number(await redis.get(key)), before + (reply.calls ? 0 : 1));
+      if (!reply.calls) {
+        await jobs.reconcileUnsent(job.id);
+        await recovery.recover();
+        await jobs.reconcileUnsent(job.id);
+        await recovery.recover();
+        assert.equal(Number(await redis.get(key)), before);
+      }
+      assert.equal(await count(id), 0);
+    }
+  });
+  await t.test('recupera el cupo si Redis falla durante la devolución', async () => {
+    const id = await createUser('redis-cold');
+    const key = 'ops:daily_requests:' + new Date().toISOString().slice(0, 10);
+    const before = Number(await redis.get(key));
+    const job = await jobs.create(id, url);
+    const offline = Object.create(jobs);
+    offline.redisService = {
+      refundBudget: async () => {
+        throw new Error('offline');
+      },
+    };
+    await offline.updateStatus(job.id, 'error', {}, false, true);
+    assert.equal((await J.findById(job.id)).refundPending, true);
+    await recovery.recover();
+    assert.equal((await J.findById(job.id)).refundPending, undefined);
+    assert.equal(Number(await redis.get(key)), before);
+  });
   await t.test('un trabajo vencido no invoca a Gemini', async () => {
     const id = await createUser('expired');
     const key = 'ops:daily_tokens:' + new Date().toISOString().slice(0, 10);
@@ -282,6 +350,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
     item.data.deadline = Date.now() - 1;
     let called = false;
     const ai = {
+      waitUntilReady: async () => {},
       analyze: async () => {
         called = true;
       },
@@ -305,6 +374,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
       const item = await queue.getJob(job.id);
       const { HttpException } = require('@nestjs/common');
       const busy = {
+        waitUntilReady: async () => {},
         analyze: async () => {
           throw new HttpException({ errorCode: 'AI_BUSY' }, 503);
         },
@@ -312,6 +382,7 @@ test('Consistencia con MongoDB standalone y Redis', async (t) => {
       await assert.rejects(new JobsProcessor(jobs, busy, docs, users, config).process(item));
       assert.equal((await J.findById(job.id)).dispatched, false);
       const failure = {
+        waitUntilReady: async () => {},
         analyze: async () => {
           throw new HttpException({ errorCode: 'AI_TIMEOUT', calls: [modelCall] }, 504);
         },

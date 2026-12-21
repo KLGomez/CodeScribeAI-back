@@ -76,6 +76,8 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
       return;
     }
 
+    let claimed = false;
+    let confirmedUnused = false;
     try {
       const user = await this.usersService.findByIdWithToken(userId);
       if (!user) {
@@ -84,6 +86,10 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
 
       const key = this.configService.get<string>('githubTokenEncryptionKey');
       const githubToken = user.githubToken ? decryptToken(user.githubToken, key) : '';
+
+      if (deadline > Date.now() + 1000) {
+        await this.aiGatewayService.waitUntilReady(deadline);
+      }
 
       // Etapa 2: Leyendo repositorio con Git Trees API
       await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
@@ -102,6 +108,7 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         // Otro worker ya tomó este trabajo. Solo él puede cerrarlo.
         return;
       }
+      claimed = true;
       const result = await this.aiGatewayService.analyze({
         remainingMs,
         repoUrl,
@@ -164,7 +171,10 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
       const detail = error?.response?.data?.detail;
       if (httpResponse && typeof httpResponse === 'object') {
         const respObj = httpResponse as Record<string, any>;
-        if (Array.isArray(respObj.calls)) await this.jobsService.recordUsage(jobId, respObj.calls);
+        if (Array.isArray(respObj.calls)) {
+          confirmedUnused = respObj.calls.length === 0;
+          if (!confirmedUnused) await this.jobsService.recordUsage(jobId, respObj.calls);
+        }
         errorCode = respObj.errorCode || respObj.code || errorCode;
         errorMessage = respObj.message || errorMessage;
       } else if (typeof httpResponse === 'string') {
@@ -212,10 +222,13 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
           await this.jobsService.complete(jobId, persisted);
           return;
         }
-        await this.jobsService.updateStatus(jobId, JobStatus.ERROR, {
-          errorCode,
-          errorMessage,
-        });
+        await this.jobsService.updateStatus(
+          jobId,
+          JobStatus.ERROR,
+          { errorCode, errorMessage, ...(confirmedUnused ? { dispatched: false } : {}) },
+          false,
+          !claimed,
+        );
       }
 
       if (isUnrecoverable && !isLastAttempt && !(error instanceof UnrecoverableError)) {

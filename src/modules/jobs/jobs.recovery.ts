@@ -37,6 +37,11 @@ export class JobsRecovery implements OnApplicationBootstrap, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
+      const refunds = await this.model
+        .find({ status: JobStatus.ERROR, refundPending: true })
+        .limit(100)
+        .exec();
+      for (const job of refunds) await this.jobs.finishRefund(String(job._id));
       const cancellations = await this.model.find({ cancellationPending: true }).limit(100).exec();
       for (const job of cancellations) await this.jobs.finishCancellation(job);
       const pending = await this.model.find({ usagePending: true }).limit(100).exec();

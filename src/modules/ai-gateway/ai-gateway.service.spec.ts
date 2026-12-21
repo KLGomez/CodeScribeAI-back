@@ -1,13 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { HttpException } from '@nestjs/common';
-import { throwError } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { AiGatewayService } from './ai-gateway.service';
 
 describe('AiGatewayService (ACT-04)', () => {
   let service: AiGatewayService;
-  const mockHttpService = {
-    post: vi.fn(),
-  };
+  const mockHttpService = { get: vi.fn(), post: vi.fn() };
   const mockConfigService = {
     get: vi.fn().mockImplementation((key: string) => {
       if (key === 'aiService.url') return 'http://ai-service:8000';
@@ -19,6 +17,41 @@ describe('AiGatewayService (ACT-04)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     service = new AiGatewayService(mockHttpService as any, mockConfigService as any);
+  });
+
+  it('espera tras un fallo de red y una página de arranque sin enviar el repositorio', async () => {
+    vi.useFakeTimers();
+    try {
+      mockHttpService.get
+        .mockReturnValueOnce(throwError(() => new Error('reset')))
+        .mockReturnValueOnce(of({ status: 200, data: '<html>loading</html>' }))
+        .mockReturnValueOnce(
+          of({ status: 200, data: { status: 'ready', service: 'documentador-ai-service' } }),
+        );
+      const pending = service.waitUntilReady(Date.now() + 360000);
+      await vi.advanceTimersByTimeAsync(6000);
+      await pending;
+      expect(mockHttpService.get).toHaveBeenCalledTimes(3);
+      expect(mockHttpService.get.mock.calls[0][0]).toBe('http://ai-service:8000/ready');
+      expect(mockHttpService.post).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('acota la espera al plazo restante', async () => {
+    vi.useFakeTimers();
+    try {
+      mockHttpService.get.mockReturnValue(of({ status: 503 }));
+      const pending = expect(service.waitUntilReady(Date.now() + 2000)).rejects.toThrow(
+        HttpException,
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      await pending;
+      expect(mockHttpService.get).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('no debe reintentar respuestas 4xx y debe preservar status, errorCode y message', async () => {

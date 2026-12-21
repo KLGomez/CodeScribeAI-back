@@ -106,6 +106,50 @@ export class AiGatewayService {
     );
   }
 
+  // GET sin credenciales. Nunca repetir el POST por un fallo de transporte.
+  async waitUntilReady(deadline: number): Promise<void> {
+    const url = this.configService.get<string>('aiService.url');
+    const until = Math.min(deadline - 1000, Date.now() + 90_000);
+    while (Date.now() < until) {
+      const timeout = Math.min(15_000, until - Date.now());
+      if (timeout <= 0) break;
+      try {
+        const { data, status } = await firstValueFrom(
+          this.httpService.get(`${url}/ready`, {
+            timeout,
+            signal: AbortSignal.timeout(timeout),
+            maxRedirects: 0,
+            validateStatus: () => true,
+          }),
+        );
+        if (
+          status === 200 &&
+          data?.status === 'ready' &&
+          data.service === 'documentador-ai-service'
+        )
+          return;
+        if (
+          data?.detail?.reason === 'SERVICE_PAUSED' ||
+          data?.detail?.reason === 'GEMINI_NOT_CONFIGURED' ||
+          (status >= 400 && status < 500 && status !== 408 && status !== 429)
+        )
+          break;
+      } catch {
+        // Durante el arranque Render puede cerrar la conexión.
+      }
+      const delay = Math.min(3000, until - Date.now());
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    throw new HttpException(
+      {
+        errorCode: 'AI_NOT_READY',
+        message:
+          'El motor no terminó de iniciar. No se consumió tu cupo. Intenta de nuevo más tarde.',
+      },
+      503,
+    );
+  }
+
   async analyze(request: AnalyzeRequest): Promise<AnalyzeResponse> {
     const url = this.configService.get<string>('aiService.url');
     const secret = this.configService.get<string>('aiService.secret');
