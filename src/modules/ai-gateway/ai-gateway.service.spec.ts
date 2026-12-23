@@ -39,6 +39,31 @@ describe('AiGatewayService (ACT-04)', () => {
     }
   });
 
+  it('distingue una pausa confirmada de un arranque lento', async () => {
+    mockHttpService.get.mockReturnValueOnce(
+      of({ status: 503, data: { detail: { reason: 'SERVICE_PAUSED' } } }),
+    );
+    await expect(service.waitUntilReady(Date.now() + 360000)).rejects.toMatchObject({
+      response: { errorCode: 'SERVICE_PAUSED' },
+    });
+    expect(mockHttpService.get).toHaveBeenCalledOnce();
+    expect(mockHttpService.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined, 'AI_UNAVAILABLE'],
+    [{ code: 'SERVICE_PAUSED' }, 'SERVICE_PAUSED'],
+    [{ code: 'AI_UNAVAILABLE' }, 'AI_UNAVAILABLE'],
+  ])('clasifica un 503 con detalle %j como %s', async (detail, errorCode) => {
+    mockHttpService.post.mockReturnValueOnce(
+      throwError(() => ({ response: { status: 503, data: { detail } } })),
+    );
+    await expect(service.analyze({
+      repoUrl: 'https://github.com/org/demo', githubToken: '', userId: 'u1', jobId: 'j1',
+    })).rejects.toMatchObject({ response: { errorCode } });
+    expect(mockHttpService.post).toHaveBeenCalledOnce();
+  });
+
   it('acota la espera al plazo restante', async () => {
     vi.useFakeTimers();
     try {

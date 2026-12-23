@@ -51,7 +51,6 @@ export class AiGatewayService {
     if (status === 404) return 'REPO_NOT_FOUND';
     if (status === 422) return 'REPO_EMPTY';
     if (status === 429) return 'GITHUB_RATE_LIMIT';
-    if (status === 503) return 'SERVICE_PAUSED';
     return 'AI_UNAVAILABLE';
   }
 
@@ -128,13 +127,22 @@ export class AiGatewayService {
           data.service === 'documentador-ai-service'
         )
           return;
+        if (status === 503 && data?.detail?.reason === 'SERVICE_PAUSED') {
+          throw new HttpException(
+            {
+              errorCode: 'SERVICE_PAUSED',
+              message: 'Los análisis están pausados temporalmente. No se consumió tu cupo.',
+            },
+            503,
+          );
+        }
         if (
-          data?.detail?.reason === 'SERVICE_PAUSED' ||
           data?.detail?.reason === 'GEMINI_NOT_CONFIGURED' ||
           (status >= 400 && status < 500 && status !== 408 && status !== 429)
         )
           break;
-      } catch {
+      } catch (error) {
+        if (error instanceof HttpException) throw error;
         // Durante el arranque Render puede cerrar la conexión.
       }
       const delay = Math.min(3000, until - Date.now());
