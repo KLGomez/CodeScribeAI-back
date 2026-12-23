@@ -91,10 +91,10 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
         await this.aiGatewayService.waitUntilReady(deadline);
       }
 
-      // Etapa 2: Leyendo repositorio con Git Trees API
+      // El motor lee el repositorio y genera el documento en una sola solicitud.
       await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
         progress: 40,
-        stage: 'leyendo_repositorio',
+        stage: 'analizando_y_generando',
       });
 
       const remainingMs = deadline - Date.now() - 1000;
@@ -125,13 +125,7 @@ export class JobsProcessor extends WorkerHost implements OnApplicationBootstrap 
           result.commitSha,
         );
       }
-      // Etapa 3: Generando documentación con Gemini
-      await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
-        progress: 85,
-        stage: 'generando_documentacion',
-      });
-
-      // Etapa 4: Guardando documentación
+      // Etapa 3: Guardando documentación
       await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
         progress: 95,
         stage: 'guardando',

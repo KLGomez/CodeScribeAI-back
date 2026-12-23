@@ -33,6 +33,40 @@ describe('JobsProcessor (ACT-04)', () => {
     );
   });
 
+  it('anuncia el análisis antes de llamar al motor y luego pasa al guardado', async () => {
+    const id = '507f1f77bcf86cd799439011';
+    mockAiGatewayService.analyze.mockImplementationOnce(async () => {
+      expect(mockJobsService.updateStatus).toHaveBeenLastCalledWith(
+        id, JobStatus.PROCESSING, expect.objectContaining({ stage: 'analizando_y_generando' }),
+      );
+      return { markdown: '## Resultado', sections: ['Resultado'], tokensUsed: 12 };
+    });
+    mockDocumentationService.create.mockResolvedValueOnce({ _id: id });
+    await processor.process({
+      data: { jobId: id, userId: id, repoUrl: 'https://github.com/a/b' },
+    } as Parameters<JobsProcessor['process']>[0]);
+    expect(mockJobsService.updateStatus.mock.calls.map((call) => call[2].stage)).toEqual([
+      'conectando', 'analizando_y_generando', 'guardando',
+    ]);
+    expect(mockJobsService.complete).toHaveBeenCalledOnce();
+  });
+
+  it('libera la reserva si el motor confirma una pausa sin llamadas tras el envío', async () => {
+    mockAiGatewayService.analyze.mockRejectedValueOnce(
+      new HttpException({ errorCode: 'SERVICE_PAUSED', message: 'Pausa', calls: [] }, 503),
+    );
+    await expect(processor.process({
+      data: { jobId: 'paused', userId: 'u', repoUrl: 'https://github.com/a/b' },
+      attemptsMade: 0,
+      opts: { attempts: 2 },
+    } as Parameters<JobsProcessor['process']>[0])).rejects.toThrow(UnrecoverableError);
+    expect(mockJobsService.updateStatus).toHaveBeenLastCalledWith(
+      'paused', JobStatus.ERROR,
+      { errorCode: 'SERVICE_PAUSED', errorMessage: 'Pausa', dispatched: false },
+      false, false,
+    );
+  });
+
   it('no despacha si falla el arranque ni cierra el envío de otro worker', async () => {
     mockAiGatewayService.waitUntilReady.mockRejectedValueOnce(new Error('cold'));
     await expect(
