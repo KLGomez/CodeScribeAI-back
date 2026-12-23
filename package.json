@@ -34,7 +34,7 @@
     "@nestjs/throttler": "^6.7.1",
     "@notionhq/client": "^5.27.0",
     "@tryfabric/martian": "^1.2.4",
-    "axios": "^1.20.0",
+    "axios": "^1.21.0",
     "bcrypt": "^6.0.0",
     "bullmq": "^6.3.11",
     "class-transformer": "^0.5.1",
