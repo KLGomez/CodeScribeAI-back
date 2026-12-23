@@ -1,10 +1,10 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Job as BullJob } from 'bullmq';
+import { Job as BullJob, UnrecoverableError } from 'bullmq';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JobsService } from './jobs.service';
 import { JobStatus } from './schemas/job.schema';
-import { AiGatewayService } from '../ai-gateway/ai-gateway.service';
+import { AiGatewayService, AnalysisError } from '../ai-gateway/ai-gateway.service';
 import { DocumentationService } from '../documentation/documentation.service';
 import { UsersService } from '../users/users.service';
 import { decryptToken } from '../../common/utils/crypto.util';
@@ -36,13 +36,13 @@ export class JobsProcessor extends WorkerHost {
 
     this.logger.log(`Iniciando procesamiento de job ${jobId} para ${repoUrl}`);
 
-    // Etapa 1: Conectando y validando credenciales
-    await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
-      progress: 15,
-      stage: 'conectando',
-    });
-
     try {
+      // Etapa 1: Conectando y validando credenciales
+      await this.jobsService.updateStatus(jobId, JobStatus.PROCESSING, {
+        progress: 15,
+        stage: 'conectando',
+      });
+
       const user = await this.usersService.findByIdWithToken(userId);
       if (!user) {
         throw new Error('Usuario asociado al trabajo no encontrado');
@@ -102,44 +102,25 @@ export class JobsProcessor extends WorkerHost {
       this.logger.log(
         `Job ${jobId} completado exitosamente en ${Date.now() - startTime}ms`,
       );
-    } catch (error: any) {
-      this.logger.error(`Error en procesamiento de job ${jobId}: ${error.message}`);
+    } catch (error) {
+      const failure = error instanceof AnalysisError ? error : undefined;
+      const attempt = job.attemptsMade + 1;
+      this.logger.warn(`Job ${jobId}, intento ${attempt}: ${failure?.code ?? 'INTERNAL_ERROR'}`);
 
-      let errorCode = 'AI_UNAVAILABLE';
-      let errorMessage =
-        'El servicio de análisis no está disponible temporalmente. Por favor, reintenta más tarde.';
-
-      // Mapear respuestas tipificadas del motor de IA
-      const detail = error?.response?.data?.detail;
-      if (detail && typeof detail === 'object') {
-        errorCode = detail.code || errorCode;
-        errorMessage = detail.message || errorMessage;
-      } else if (typeof detail === 'string') {
-        errorMessage = detail;
-      } else if (error?.status === 429 || error?.response?.status === 429) {
-        errorCode = 'GITHUB_RATE_LIMIT';
-        errorMessage =
-          'GitHub ha limitado temporalmente las consultas. Por favor, espera unos minutos o inicia sesión con tu cuenta.';
-      } else if (error?.status === 404 || error?.response?.status === 404) {
-        errorCode = 'REPO_NOT_FOUND';
-        errorMessage =
-          'El repositorio solicitado no existe o no tienes permisos para acceder a él.';
-      } else if (error?.status === 422 || error?.response?.status === 422) {
-        errorCode = 'REPO_EMPTY';
-        errorMessage = 'El repositorio está vacío o no contiene código fuente válido para analizar.';
-      } else if (
-        error?.code === 'ECONNABORTED' ||
-        error?.message?.toLowerCase().includes('timeout')
-      ) {
-        errorCode = 'AI_TIMEOUT';
-        errorMessage = 'El tiempo de espera para generar la documentación ha expirado.';
+      // ERROR closes the SSE stream, so publish it only on a terminal failure.
+      if (failure?.retryable !== false && attempt < (job.opts.attempts ?? 1)) {
+        await this.jobsService.updateStatus(jobId, JobStatus.QUEUED, {
+          progress: 0,
+          stage: 'conectando',
+        });
+        throw error;
       }
 
       await this.jobsService.updateStatus(jobId, JobStatus.ERROR, {
-        errorCode,
-        errorMessage,
+        errorCode: failure?.code ?? 'AI_UNAVAILABLE',
+        errorMessage: failure?.message ?? 'No se pudo completar el análisis. Intentá nuevamente.',
       });
-
+      if (failure?.retryable === false) throw new UnrecoverableError(failure.code);
       throw error;
     }
   }

@@ -1,6 +1,7 @@
-import { Injectable, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
+import { isAxiosError } from 'axios';
 import { firstValueFrom } from 'rxjs';
 
 export interface AnalyzeRequest {
@@ -20,11 +21,59 @@ export interface AnalyzeResponse {
   truncated?: boolean;
 }
 
+// Only expose known codes and local messages. Upstream errors may contain credentials.
+const messages = {
+  REPO_NOT_FOUND: 'El repositorio no existe o no tenés permisos para acceder.',
+  REPO_EMPTY: 'El repositorio no contiene código fuente válido para analizar.',
+  INVALID_REQUEST: 'La solicitud de análisis no es válida.',
+  GITHUB_RATE_LIMIT:
+    'GitHub limitó las consultas. Volvé a intentarlo más tarde.',
+  AI_BUSY: 'El motor está ocupado. Volvé a intentarlo en unos instantes.',
+  AI_TIMEOUT: 'El tiempo de espera para generar la documentación ha expirado.',
+  AI_UNAVAILABLE: 'El servicio de análisis no está disponible temporalmente.',
+};
+
+export class AnalysisError extends Error {
+  constructor(
+    readonly code: keyof typeof messages,
+    readonly retryable: boolean,
+  ) {
+    super(messages[code]);
+  }
+}
+
+function mapFailure(error: unknown): AnalysisError {
+  if (!isAxiosError<{ detail?: { code?: string } }>(error)) {
+    return new AnalysisError('AI_UNAVAILABLE', true);
+  }
+  const status = error.response?.status;
+  const code = error.response?.data?.detail?.code;
+  if (status === 404 && code === 'REPO_NOT_FOUND')
+    return new AnalysisError(code, false);
+  if (status === 422 && code === 'REPO_EMPTY')
+    return new AnalysisError(code, false);
+  if (status === 400 || status === 422)
+    return new AnalysisError('INVALID_REQUEST', false);
+  if (status === 429 && code === 'GITHUB_RATE_LIMIT')
+    return new AnalysisError(code, false);
+  if (status === 503 && code === 'AI_BUSY')
+    return new AnalysisError(code, true);
+  if (
+    status === 504 ||
+    status === 408 ||
+    error.code === 'ECONNABORTED' ||
+    error.code === 'ETIMEDOUT'
+  ) {
+    return new AnalysisError('AI_TIMEOUT', true);
+  }
+  return new AnalysisError(
+    'AI_UNAVAILABLE',
+    !status || status >= 500 || status === 429,
+  );
+}
+
 @Injectable()
 export class AiGatewayService {
-  private readonly logger = new Logger(AiGatewayService.name);
-  private readonly MAX_RETRIES = 3;
-
   constructor(
     private httpService: HttpService,
     private configService: ConfigService,
@@ -34,31 +83,17 @@ export class AiGatewayService {
     const url = this.configService.get<string>('aiService.url');
     const secret = this.configService.get<string>('aiService.secret');
 
-    for (let attempt = 1; attempt <= this.MAX_RETRIES; attempt++) {
-      try {
-        this.logger.log(
-          `[attempt ${attempt}] Calling AI Service for job ${request.jobId}`,
-        );
-        const { data } = await firstValueFrom(
-          this.httpService.post<AnalyzeResponse>(`${url}/analyze`, request, {
-            headers: { 'X-Internal-Secret': secret },
-            timeout: 360_000, // 6 min — generous for large repos
-          }),
-        );
-        return data;
-      } catch (error: any) {
-        this.logger.warn(
-          `Attempt ${attempt} failed: ${error?.message ?? 'unknown'}`,
-        );
-        if (attempt === this.MAX_RETRIES) {
-          throw new HttpException(
-            `AI Service unavailable after ${this.MAX_RETRIES} retries`,
-            HttpStatus.SERVICE_UNAVAILABLE,
-          );
-        }
-        // Exponential backoff: 2s, 4s, 8s
-        await new Promise((r) => setTimeout(r, 2 ** attempt * 1000));
-      }
+    // BullMQ owns the retry budget. One HTTP call per queue attempt.
+    try {
+      const { data } = await firstValueFrom(
+        this.httpService.post<AnalyzeResponse>(`${url}/analyze`, request, {
+          headers: { 'X-Internal-Secret': secret },
+          timeout: 360_000,
+        }),
+      );
+      return data;
+    } catch (error) {
+      throw mapFailure(error);
     }
   }
 }
