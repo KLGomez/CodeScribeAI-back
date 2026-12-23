@@ -2,9 +2,13 @@ name: CI - Backend
 
 on:
   push:
-    branches: [main, develop, 'release/**']
+    branches: [main, develop, 'release/**', 'staging/**']
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'release/**', 'staging/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:

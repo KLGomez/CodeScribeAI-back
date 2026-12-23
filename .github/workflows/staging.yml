@@ -2,6 +2,7 @@ name: Staging temporal
 on:
   push:
     branches: [staging/fases-1-4]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -16,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: KLGomez/CodeScribeAI-front
-          ref: 7b37c1c84744dc31bfa80ea59a3c995dcbbe20a4
+          ref: e4739434e3787a753e0f72014c1a33d9f3d9f24d
           path: frontend
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: KLGomez/CodeScribeAI-motor-ai
-          ref: 236ebfa91936b0bb3900f15a080b248e35d29ccc
+          ref: ae53708c8c0652706b0528a3d80bd1ea24014831
           path: motor
           persist-credentials: false
       - name: Levantar los cinco servicios, probar y retirar el entorno
